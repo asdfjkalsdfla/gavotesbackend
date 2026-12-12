@@ -1,17 +1,17 @@
 {
   "dependencies": {
-    "@turf/simplify": "^7.4.0",
-    "@turf/turf": "^7.4.0",
+    "@turf/simplify": "^7.5.1",
+    "@turf/turf": "^7.5.1",
     "adm-zip": "^0.6.1",
     "argparse": "^3.0.4",
     "csv": "^6.6.4",
     "lodash": "^4.18.1",
     "progress": "^2.0.3",
-    "puppeteer": "^25.16.0",
+    "puppeteer": "^25.19.0",
     "puppeteer-extra": "^3.3.6",
     "puppeteer-extra-plugin-stealth": "^2.11.2",
     "shapefile": "^0.6.6",
     "xml2js": "^0.6.2"
   },
-  "packageManager": "pnpm@12.18.0"
+  "packageManager": "pnpm@12.29.0"
 }
