@@ -3,9 +3,9 @@ const { ArgumentParser } = require("argparse");
 const fs = require("fs");
 const path = require("path");
 const { centerOfMass } = require("@turf/turf");
-const simplify = require("@turf/simplify");
+const { simplify } = require("@turf/simplify");
 
-const main = async (inputFile, outFile, isPrecinctLevel) => {
+const main = async (inputFile, outFile, isPrecinctLevel, year) => {
   let geoJSONFile = fs.readFileSync(inputFile);
   let geoJSON = JSON.parse(geoJSONFile);
 
@@ -35,7 +35,7 @@ const main = async (inputFile, outFile, isPrecinctLevel) => {
     const properties = {
       id,
       ID: propertiesPrior.ID,
-      CNTY: propertiesPrior.CNTY,
+      CNTY: propertiesPrior.CNTY ?? propertiesPrior.CONTY,
       CTYNAME: propertiesPrior.CTYNAME,
       PRECINCT_I: propertiesPrior.PRECINCT_I,
       PRECINCT_N: propertiesPrior.PRECINCT_N,
@@ -153,7 +153,7 @@ const main = async (inputFile, outFile, isPrecinctLevel) => {
       );
       value.features = newFeatures;
       fs.writeFileSync(
-        `${dir}/GA_precincts_2022_${key}_simple.json`,
+        `${dir}/GA_precincts_${year}_${key}_simple.json`,
         JSON.stringify(value)
       );
     });
@@ -206,7 +206,14 @@ cliParser.add_argument("-p", "--precinctLevel", {
   nargs: "*",
   help: "is the file precinct level",
 });
+cliParser.add_argument("-y", "--year", {
+  type: "str",
+  help: "year label for split county files (inferred from filenames if omitted)",
+});
 
-const { inputFile, outFile, precinctLevel } = cliParser.parse_args();
+const { inputFile, outFile, precinctLevel, year } = cliParser.parse_args();
 const isPrecinctLevel = precinctLevel ? true : false;
-main(inputFile, outFile, isPrecinctLevel);
+const resolvedYear =
+  year ||
+  (outFile.match(/\d{4}/) || inputFile.match(/\d{4}/) || ["2024"])[0];
+main(inputFile, outFile, isPrecinctLevel, resolvedYear);
