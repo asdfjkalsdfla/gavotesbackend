@@ -199,7 +199,11 @@ def load_voter_history_2023_to_parquet(spark):
         )
         dfAll = dfFile if dfAll is None else dfAll.unionByName(dfFile)
 
-    dfAll.write.mode("append").partitionBy("election").parquet("data/votehistory/data.parquet")
+    # Overwrite only the election partition(s) present in dfAll so re-ingesting
+    # an updated election file (e.g. 2026_A-12601.zip) replaces that partition
+    # cleanly instead of appending duplicate rows.
+    spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+    dfAll.write.mode("overwrite").partitionBy("election").parquet("data/votehistory/data.parquet")
 
 
 def build_voter_history(spark):
