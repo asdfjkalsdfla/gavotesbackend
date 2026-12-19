@@ -14,6 +14,8 @@ def create_spark_session():
     return SparkSession.builder \
         .master("local[6]") \
         .appName("GAVotesVisual") \
+        .config("spark.driver.bindAddress", "127.0.0.1") \
+        .config("spark.driver.host", "127.0.0.1") \
         .config("spark.driver.memory", "8g") \
         .config("spark.executor.memory", "8g") \
         .config("spark.driver.maxResultSize", "4g") \
@@ -49,6 +51,7 @@ def build_voter_profiles_from_absentee(spark, incremental=False):
     # elections marked "new" are read from disk; everything else is assumed to
     # already be reflected in the existing parquet output.
     elections = [
+        {"election": "2026_general", "priority": 2026.2, "new": True},
         {"election": "2026_primary_runoff", "priority": 2026.1, "new": True},
         {"election": "2026_primary", "priority": 2026.0, "new": True},
         {"election": "2025_general", "priority": 2025, "new": True},
@@ -200,7 +203,11 @@ def load_voter_history_2023_to_parquet(spark):
 
 
 def build_voter_history(spark):
+    with open("voterHistoryExcludes.txt") as f:
+        excludeIds = [int(line.strip()) for line in f if line.strip()]
+
     dfVoterInfoFromAbsentee = spark.read.parquet("data/votehistory/dataVoters.parquet")
+    dfVoterInfoFromAbsentee = dfVoterInfoFromAbsentee.filter(~F.col("id").isin(excludeIds))
     df = spark.read.parquet("data/votehistory/data.parquet")
 
     dfWithAllGrouped = df.groupBy("id").agg(
@@ -288,7 +295,7 @@ def build_voter_history(spark):
 def summarize_voter_history(spark):
     cnt_cond = lambda cond: F.sum(F.when(cond, 1).otherwise(0))
 
-    with open("excludes.txt") as f:
+    with open("voterHistoryExcludes.txt") as f:
         excludeIds = [int(line.strip()) for line in f if line.strip()]
 
     dfVoterInfoFromAbsentee = spark.read.parquet("data/votehistory/dataVoters.parquet")
@@ -375,6 +382,6 @@ if __name__ == "__main__":
     # build_voter_profiles_from_absentee(spark, incremental=True)
     # load_voter_history_2023_to_parquet(spark)
     # build_voter_history(spark)
-    pull_election_history(spark)
+    # pull_election_history(spark)
     # summarize_voter_history(spark)
     # search_voter("Test", "Test", "Test")
