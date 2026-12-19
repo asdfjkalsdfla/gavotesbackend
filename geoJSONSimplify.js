@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Source precinct shapefiles come from the Georgia Legislative and Congressional
+// Reapportionment Office: https://www.legis.ga.gov/joint-office/reapportionment
 const { ArgumentParser } = require("argparse");
 const fs = require("fs");
 const path = require("path");
