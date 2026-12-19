@@ -1,16 +1,30 @@
-from pyspark.sql import SparkSession
+from pyspark.sql import SparkSession, Window
 import pyspark.sql.functions as F
 from pyspark.sql.types import *
 import pyspark.pandas as ps
 import glob
+import json
 import os
 import shutil
+import sys
+
+from voterHistory_normalize import (
+    extract_zip5,
+    normalize_city_deterministic,
+    normalize_county,
+    normalize_person_name,
+    normalize_street_deterministic,
+)
 
 VOTER_PROFILES_OUTPUT = "data/votehistory/dataVoters.parquet"
 VOTER_PROFILES_OUTPUT_TMP = "data/votehistory/dataVoters_tmp.parquet"
+VOTER_PROFILES_CLEAN_OUTPUT = "data/votehistory/dataVoters_clean.parquet"
+OVERRIDES_DIR = "data/voterHistory_overrides"
 
 
 def create_spark_session():
+    os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
+    os.environ.setdefault("PYSPARK_DRIVER_PYTHON", sys.executable)
     return SparkSession.builder \
         .master("local[6]") \
         .appName("GAVotesVisual") \
@@ -112,8 +126,18 @@ def build_voter_profiles_from_absentee(spark, incremental=False):
         dfExisting = spark.read.parquet(VOTER_PROFILES_OUTPUT)
         dfAll = dfAll.unionByName(dfExisting)
 
-    dfLatestYear = dfAll.groupby("id").agg(F.max(F.col("absenteeDataYear")).alias("absenteeDataYear"))
-    dfVoterInfoFromAbsentee = dfLatestYear.join(dfAll, ["id", "absenteeDataYear"], how="inner").distinct()
+    # Pick exactly 1 canonical profile per voter ID (highest absenteeDataYear, deterministic tie-breaker)
+    w_latest = Window.partitionBy("id").orderBy(
+        F.col("absenteeDataYear").desc_nulls_last(),
+        F.col("countyCurrent").asc_nulls_last(),
+        F.col("city").asc_nulls_last(),
+        F.col("streetName").asc_nulls_last(),
+    )
+    dfVoterInfoFromAbsentee = (
+        dfAll.withColumn("_rn", F.row_number().over(w_latest))
+        .filter(F.col("_rn") == 1)
+        .drop("_rn")
+    )
 
     if incremental and os.path.exists(VOTER_PROFILES_OUTPUT):
         # Write to a temp location first since we're reading from
@@ -206,11 +230,173 @@ def load_voter_history_2023_to_parquet(spark):
     dfAll.write.mode("overwrite").partitionBy("election").parquet("data/votehistory/data.parquet")
 
 
-def build_voter_history(spark):
+def clean_voter_profiles(spark, overrides_dir=OVERRIDES_DIR):
+    """Apply Tier 1 (deterministic USPS/casing/dedup), Tier 2 (TIGER/Line + ZIP city),
+    and Tier 3 (fuzzy cluster overrides) to dataVoters.parquet -> dataVoters_clean.parquet.
+
+    Preserves raw dataVoters.parquet untouched so override generation remains reproducible.
+    """
+    dfRaw = spark.read.parquet(VOTER_PROFILES_OUTPUT)
+
+    # Deduplicate by voter id (fixes historical ties on max absenteeDataYear)
+    w_dedup = Window.partitionBy("id").orderBy(
+        F.col("absenteeDataYear").desc_nulls_last(),
+        F.col("countyCurrent").asc_nulls_last(),
+        F.col("city").asc_nulls_last(),
+        F.col("streetName").asc_nulls_last(),
+    )
+    df = (
+        dfRaw.withColumn("_rn", F.row_number().over(w_dedup))
+        .filter(F.col("_rn") == 1)
+        .drop("_rn")
+    )
+
+    # Tier 1 deterministic UDFs (lambda wrappers avoid Spark type-hint eval warning)
+    udf_county = F.udf(lambda s: normalize_county(s), StringType())
+    udf_city = F.udf(lambda s: normalize_city_deterministic(s), StringType())
+    udf_street = F.udf(lambda s: normalize_street_deterministic(s), StringType())
+    udf_name = F.udf(lambda s: normalize_person_name(s), StringType())
+    udf_zip5 = F.udf(lambda s: extract_zip5(s), StringType())
+
+    df = df.withColumns({
+        "countyCurrent": udf_county(F.col("countyCurrent")),
+        "city_t1": udf_city(F.col("city")),
+        "street_t1": udf_street(F.col("streetName")),
+        "zip5": udf_zip5(F.col("zip")),
+        "firstName": udf_name(F.col("firstName")),
+        "middleName": udf_name(F.col("middleName")),
+        "lastName": udf_name(F.col("lastName")),
+    })
+
+    # Tier 2A: Recover blank / ZIP-in-city rows via (county, zip5) -> canonical_city
+    zip_csv = os.path.join(overrides_dir, "zip_city_fallback.csv")
+    if os.path.exists(zip_csv):
+        dfZipMap = (
+            spark.read.options(header=True)
+            .csv(zip_csv)
+            .select(
+                F.col("county").alias("_z_county"),
+                F.col("zip5").alias("_z_zip5"),
+                F.col("canonical_city").alias("_z_city"),
+            )
+        )
+        # Also prepare a zip5-only fallback for rare county/zip mismatches
+        dfZipOnly = (
+            spark.read.options(header=True)
+            .csv(zip_csv)
+            .withColumn("_cnt", F.col("voter_count").cast("long"))
+            .withColumn(
+                "_zrn",
+                F.row_number().over(Window.partitionBy("zip5").orderBy(F.col("_cnt").desc())),
+            )
+            .filter(F.col("_zrn") == 1)
+            .select(F.col("zip5").alias("_zo_zip5"), F.col("canonical_city").alias("_zo_city"))
+        )
+        df = (
+            df.join(
+                F.broadcast(dfZipMap),
+                (df["countyCurrent"] == dfZipMap["_z_county"]) & (df["zip5"] == dfZipMap["_z_zip5"]),
+                how="left",
+            )
+            .join(F.broadcast(dfZipOnly), df["zip5"] == dfZipOnly["_zo_zip5"], how="left")
+            .withColumn("city_t1", F.coalesce(F.col("city_t1"), F.col("_z_city"), F.col("_zo_city")))
+            .drop("_z_county", "_z_zip5", "_z_city", "_zo_zip5", "_zo_city")
+        )
+
+    # Tier 2A: Apply city typo overrides
+    city_csv = os.path.join(overrides_dir, "city_overrides.csv")
+    if os.path.exists(city_csv):
+        dfCityMap = (
+            spark.read.options(header=True)
+            .csv(city_csv)
+            .select(
+                F.col("county").alias("_c_county"),
+                F.col("city_t1").alias("_c_city_t1"),
+                F.col("canonical_city").alias("_c_canon"),
+            )
+        )
+        df = (
+            df.join(
+                F.broadcast(dfCityMap),
+                (df["countyCurrent"] == dfCityMap["_c_county"]) & (df["city_t1"] == dfCityMap["_c_city_t1"]),
+                how="left",
+            )
+            .withColumn("city", F.coalesce(F.col("_c_canon"), F.col("city_t1")))
+            .drop("_c_county", "_c_city_t1", "_c_canon")
+        )
+    else:
+        df = df.withColumn("city", F.col("city_t1"))
+
+    # Tier 2B (TIGER/Line) + Tier 3 (fuzzy cluster) street overrides
+    street_csv = os.path.join(overrides_dir, "street_overrides.csv")
+    if os.path.exists(street_csv):
+        dfStreetMap = (
+            spark.read.options(header=True)
+            .csv(street_csv)
+            .select(
+                F.col("county").alias("_s_county"),
+                F.col("city").alias("_s_city"),
+                F.col("street_t1").alias("_s_street_t1"),
+                F.col("canonical_street").alias("_s_canon"),
+            )
+        )
+        df = (
+            df.join(
+                F.broadcast(dfStreetMap),
+                (df["countyCurrent"] == dfStreetMap["_s_county"])
+                & (df["city"] == dfStreetMap["_s_city"])
+                & (df["street_t1"] == dfStreetMap["_s_street_t1"]),
+                how="left",
+            )
+            .withColumn("streetName", F.coalesce(F.col("_s_canon"), F.col("street_t1")))
+            .drop("_s_county", "_s_city", "_s_street_t1", "_s_canon")
+        )
+    else:
+        df = df.withColumn("streetName", F.col("street_t1"))
+
+    df = df.drop("city_t1", "street_t1", "zip5")
+    df.write.mode("overwrite").partitionBy("countyCurrent").parquet(VOTER_PROFILES_CLEAN_OUTPUT)
+    print(f"Wrote cleaned voter profiles to {VOTER_PROFILES_CLEAN_OUTPUT}")
+
+
+def build_counties_json(spark, use_clean=True):
+    """Regenerate data/voterHistory/counties/<County>.json from voter profiles."""
+    source = VOTER_PROFILES_CLEAN_OUTPUT if (use_clean and os.path.exists(VOTER_PROFILES_CLEAN_OUTPUT)) else VOTER_PROFILES_OUTPUT
+    dfVoters = spark.read.parquet(source)
+    rows = (
+        dfVoters.filter(
+            F.col("countyCurrent").isNotNull()
+            & (F.trim(F.col("countyCurrent")) != "")
+            & F.col("city").isNotNull()
+            & (F.trim(F.col("city")) != "")
+        )
+        .groupBy("countyCurrent")
+        .agg(F.collect_set("city").alias("cities"))
+        .collect()
+    )
+    out_dir = "data/voterHistory/counties"
+    os.makedirs(out_dir, exist_ok=True)
+    for fpath in glob.glob(os.path.join(out_dir, "*.json")):
+        os.remove(fpath)
+    for row in rows:
+        county = row["countyCurrent"]
+        cities = sorted(row["cities"])
+        with open(os.path.join(out_dir, f"{county}.json"), "w", encoding="utf-8") as f:
+            json.dump({"cities": cities, "id": county}, f)
+    print(f"Wrote {len(rows)} county JSON files to {out_dir}")
+
+
+def build_voter_history(spark, use_clean=True):
     with open("voterHistoryExcludes.txt") as f:
         excludeIds = [int(line.strip()) for line in f if line.strip()]
 
-    dfVoterInfoFromAbsentee = spark.read.parquet("data/votehistory/dataVoters.parquet")
+    profiles_path = (
+        VOTER_PROFILES_CLEAN_OUTPUT
+        if (use_clean and os.path.exists(VOTER_PROFILES_CLEAN_OUTPUT))
+        else VOTER_PROFILES_OUTPUT
+    )
+    print(f"Building voter history DynamoDB exports from {profiles_path}...")
+    dfVoterInfoFromAbsentee = spark.read.parquet(profiles_path)
     dfVoterInfoFromAbsentee = dfVoterInfoFromAbsentee.filter(~F.col("id").isin(excludeIds))
     df = spark.read.parquet("data/votehistory/data.parquet")
 
@@ -385,6 +571,8 @@ if __name__ == "__main__":
     spark = create_spark_session()
     # build_voter_profiles_from_absentee(spark, incremental=True)
     # load_voter_history_2023_to_parquet(spark)
+    # clean_voter_profiles(spark)  # Run voterHistory_build_overrides.py first if overrides need refreshing
+    # build_counties_json(spark)
     # build_voter_history(spark)
     # pull_election_history(spark)
     # summarize_voter_history(spark)
