@@ -1,18 +1,30 @@
 # import findspark
 # findspark.init()
+import glob
+import os
 import pyspark.sql.functions as F
 from pyspark.sql import Window
 
 from datetime import datetime, timezone
 
 class AbsenteeBallots:
-    def __init__(self, spark, election, electionDate, files, idOverridesFile=False, lastUpdated=None):
+    def __init__(self, spark, election, electionDate, files, idOverridesFile=False, lastUpdated=None, crosswalkFile=None):
         self.spark = spark
         self.election = election
         self.electionDate = electionDate
+        input_files = files
+        if isinstance(files, str) and os.path.isdir(files):
+            csv_files = sorted(glob.glob(os.path.join(files, "*.csv")))
+            if len(csv_files) > 1:
+                csv_files = [
+                    f for f in csv_files if os.path.basename(f).upper() != "STATEWIDE.CSV"
+                ]
+            if csv_files:
+                input_files = csv_files
         self.dfBase = spark.read.option("header", True).option(
-            "inferSchema", False).csv(files)
-        self.idOverridesFile=idOverridesFile
+            "inferSchema", False).csv(input_files)
+        self.idOverridesFile = idOverridesFile
+        self.crosswalkFile = crosswalkFile
         self.dfCleansedBaseData = None
         self.summaries = {}
         self.lastUpdated = lastUpdated or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -50,17 +62,57 @@ class AbsenteeBallots:
         dfVotesByDate = dfAccepted.groupby(["county", "precinct", "DateDT"]).agg(F.count("Voter Registration #").alias("votesOnDate"))
 
         # Cleansed Data
-        cleansedData = dfVotesByDate.withColumn("county", F.upper(dfVotesByDate["county"]))
+        cleansedData = dfVotesByDate.withColumn("county", F.upper(F.trim(dfVotesByDate["county"])))
         cleansedData = cleansedData.withColumn("county", F.when(F.col("county").startswith("BENHILL"),"BEN HILL").
                                                 when(F.col("county").startswith("JEFFDAVIS"),"JEFF DAVIS").
                                                 otherwise(F.col("county")))
 
-        if self.idOverridesFile :
-            dfIDCorrections = self.spark.read.option("header", True).option("inferSchema", False).csv(self.idOverridesFile)
-            cleansedData = cleansedData.withColumnRenamed("precinct","absenteePrecinct")
+        # Step 1: Map absentee County Precinct codes/names to same-year shapefile precinct IDs
+        if self.idOverridesFile:
+            dfIDCorrections = (
+                self.spark.read.option("header", True)
+                .option("inferSchema", False)
+                .csv(self.idOverridesFile)
+                .select(
+                    F.upper(F.trim(F.col("county"))).alias("county"),
+                    F.col("absenteePrecinct"),
+                    F.upper(F.trim(F.col("precinct"))).alias("mapped_precinct"),
+                )
+                .dropDuplicates(["county", "absenteePrecinct"])
+            )
+            cleansedData = cleansedData.withColumnRenamed("precinct", "absenteePrecinct")
             cleansedData = cleansedData.join(dfIDCorrections, ["county", "absenteePrecinct"], how='left')
+            cleansedData = cleansedData.withColumn(
+                "precinct",
+                F.upper(F.trim(F.coalesce(F.col("mapped_precinct"), F.col("absenteePrecinct")))),
+            ).drop("mapped_precinct")
+        else:
+            cleansedData = cleansedData.withColumn("precinct", F.upper(F.trim(cleansedData["precinct"])))
 
-        cleansedData = cleansedData.withColumn("precinct", F.upper(cleansedData["precinct"]))
+        # Step 2: Reallocate ballots from historical shapefile precincts to target shapefile precincts
+        if self.crosswalkFile:
+            dfCrosswalk = (
+                self.spark.read.option("header", True)
+                .option("inferSchema", True)
+                .csv(self.crosswalkFile)
+                .select(
+                    F.upper(F.trim(F.col("county"))).alias("county"),
+                    F.upper(F.trim(F.col("source_precinct"))).alias("source_precinct"),
+                    F.upper(F.trim(F.col("target_precinct"))).alias("target_precinct"),
+                    F.col("weight").cast("double").alias("weight"),
+                )
+            )
+            cleansedData = cleansedData.join(
+                dfCrosswalk,
+                (cleansedData["county"] == dfCrosswalk["county"])
+                & (cleansedData["precinct"] == dfCrosswalk["source_precinct"]),
+                how="left",
+            ).select(
+                cleansedData["county"],
+                F.coalesce(dfCrosswalk["target_precinct"], cleansedData["precinct"]).alias("precinct"),
+                cleansedData["DateDT"],
+                (cleansedData["votesOnDate"] * F.coalesce(dfCrosswalk["weight"], F.lit(1.0))).alias("votesOnDate"),
+            )
 
         # Cache the value so we don't recompute it with every summary generated
         cleansedData = cleansedData.cache()
@@ -80,8 +132,11 @@ class AbsenteeBallots:
             levelName = "statewide"
 
         # Group by the summary level            
-        dfVotesByDate = self.dfCleansedBaseData.groupby(level + ["DateDT"]).agg(
-            F.sum("votesOnDate").alias("votesOnDate"))
+        dfVotesByDate = (
+            self.dfCleansedBaseData.groupby(level + ["DateDT"])
+            .agg(F.round(F.sum("votesOnDate")).cast("long").alias("votesOnDate"))
+            .filter(F.col("votesOnDate") > 0)
+        )
         # Add the days from the election
         dfVotesByDate = dfVotesByDate.withColumn(
             "DaysFromElection", F.datediff("DateDT", F.to_date(F.lit(self.electionDate))))
