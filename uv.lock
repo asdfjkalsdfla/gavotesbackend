@@ -70,7 +70,7 @@ requires-dist = [
     { name = "numpy", specifier = "==2.5.3" },
     { name = "pandas", specifier = ">=2.3.3,<3.0" },
     { name = "pyarrow", specifier = ">=26.0.1" },
-    { name = "rapidfuzz", specifier = ">=3.14.0" },
+    { name = "rapidfuzz", specifier = ">=3.14.7" },
 ]
 
 [package.metadata.requires-dev]

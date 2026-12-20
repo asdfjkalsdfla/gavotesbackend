@@ -14,7 +14,7 @@ dependencies = [
     "numpy==2.5.3",
     "pandas>=2.3.3,<3.0",
     "pyarrow>=26.0.1",
-    "rapidfuzz>=3.14.0",
+    "rapidfuzz>=3.14.7",
 ]
 
 [project.scripts]
