@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
@@ -101,21 +104,213 @@ class TestDeploy(unittest.TestCase):
         s3_prom = mock.MagicMock()
         cf_prom = mock.MagicMock()
         paginator = mock.MagicMock()
-        paginator.paginate.return_value = [
-            {"Contents": [{"Key": "static/absentee/a.json"}, {"Key": "static/shapeFiles/b.csv"}]}
+        paginator.paginate.side_effect = [
+            [{"Contents": [{"Key": "static/absentee/a.json"}, {"Key": "static/shapeFiles/b.csv"}]}],
+            [{"Contents": []}],
         ]
         s3_prom.get_paginator.return_value = paginator
 
         copied = promote_to_prod(deploy_cfg=cfg, dry_run=False, s3_client=s3_prom, cf_client=cf_prom)
         self.assertEqual(copied, 2)
         self.assertEqual(s3_prom.copy_object.call_count, 2)
-        self.assertEqual(s3_prom.copy_object.call_args_list[0].kwargs["Bucket"], "prod-bkt")
-        self.assertEqual(
-            s3_prom.copy_object.call_args_list[0].kwargs["CopySource"],
-            {"Bucket": "staging-bkt", "Key": "static/absentee/a.json"},
-        )
+        copied_keys = {call.kwargs["Key"] for call in s3_prom.copy_object.call_args_list}
+        self.assertEqual(copied_keys, {"static/absentee/a.json", "static/shapeFiles/b.csv"})
+        for call in s3_prom.copy_object.call_args_list:
+            self.assertEqual(call.kwargs["Bucket"], "prod-bkt")
+            self.assertEqual(
+                call.kwargs["CopySource"],
+                {"Bucket": "staging-bkt", "Key": call.kwargs["Key"]},
+            )
         cf_prom.create_invalidation.assert_called_once()
         self.assertEqual(cf_prom.create_invalidation.call_args.kwargs["DistributionId"], "CFPROD")
+
+    def test_promote_skips_unchanged_and_copies_only_diffs(self) -> None:
+        cfg = DeployConfig(
+            s3_latest_bucket="staging-bkt",
+            s3_prod_bucket="prod-bkt",
+            cf_latest_dist_id="CFSTAGE",
+            cf_prod_dist_id="CFPROD",
+        )
+        t_old = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+        t_new = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+
+        src_items = [
+            {"Key": "static/unchanged.json", "Size": 100, "ETag": '"aaa"', "LastModified": t_new},
+            {"Key": "static/changed_etag.json", "Size": 100, "ETag": '"bbb"', "LastModified": t_old},
+            {"Key": "static/changed_size.json", "Size": 200, "ETag": '"ccc"', "LastModified": t_old},
+            {"Key": "static/new.json", "Size": 50, "ETag": '"ddd"', "LastModified": t_new},
+            {"Key": "static/mp_unchanged.json", "Size": 9000000, "ETag": '"eee-2"', "LastModified": t_old},
+            {"Key": "static/mp_newer.json", "Size": 9000000, "ETag": '"fff-2"', "LastModified": t_new},
+        ]
+        dst_items = [
+            {"Key": "static/unchanged.json", "Size": 100, "ETag": '"aaa"', "LastModified": t_old},
+            {"Key": "static/changed_etag.json", "Size": 100, "ETag": '"old"', "LastModified": t_new},
+            {"Key": "static/changed_size.json", "Size": 150, "ETag": '"ccc"', "LastModified": t_new},
+            {"Key": "static/mp_unchanged.json", "Size": 9000000, "ETag": '"singlepart"', "LastModified": t_new},
+            {"Key": "static/mp_newer.json", "Size": 9000000, "ETag": '"singlepart"', "LastModified": t_old},
+        ]
+
+        s3 = mock.MagicMock()
+        cf = mock.MagicMock()
+        paginator = mock.MagicMock()
+        paginator.paginate.side_effect = [[{"Contents": src_items}], [{"Contents": dst_items}]]
+        s3.get_paginator.return_value = paginator
+
+        copied = promote_to_prod(deploy_cfg=cfg, dry_run=False, s3_client=s3, cf_client=cf)
+        self.assertEqual(copied, 4)
+        copied_keys = {call.kwargs["Key"] for call in s3.copy_object.call_args_list}
+        self.assertEqual(
+            copied_keys,
+            {
+                "static/changed_etag.json",
+                "static/changed_size.json",
+                "static/new.json",
+                "static/mp_newer.json",
+            },
+        )
+        cf.create_invalidation.assert_called_once()
+
+    def test_promote_skips_invalidation_when_no_changes_and_supports_force(self) -> None:
+        cfg = DeployConfig(
+            s3_latest_bucket="staging-bkt",
+            s3_prod_bucket="prod-bkt",
+            cf_latest_dist_id="CFSTAGE",
+            cf_prod_dist_id="CFPROD",
+        )
+        t_same = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        items = [{"Key": "static/same.json", "Size": 42, "ETag": '"abc"', "LastModified": t_same}]
+
+        s3 = mock.MagicMock()
+        cf = mock.MagicMock()
+        paginator = mock.MagicMock()
+        paginator.paginate.side_effect = [[{"Contents": items}], [{"Contents": items}]]
+        s3.get_paginator.return_value = paginator
+
+        copied = promote_to_prod(deploy_cfg=cfg, dry_run=False, s3_client=s3, cf_client=cf)
+        self.assertEqual(copied, 0)
+        s3.copy_object.assert_not_called()
+        cf.create_invalidation.assert_not_called()
+
+        # With force=True, copies even when unchanged
+        paginator.paginate.side_effect = [[{"Contents": items}]]
+        copied_forced = promote_to_prod(
+            deploy_cfg=cfg, dry_run=False, force=True, s3_client=s3, cf_client=cf
+        )
+        self.assertEqual(copied_forced, 1)
+        s3.copy_object.assert_called_once()
+        cf.create_invalidation.assert_called_once()
+
+    def test_upload_staged_skips_unchanged_local_files(self) -> None:
+        cfg = DeployConfig(
+            s3_latest_bucket="staging-bkt",
+            s3_prod_bucket="prod-bkt",
+            cf_latest_dist_id="CFSTAGE",
+            cf_prod_dist_id="CFPROD",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = Path(tmpdir)
+            out_dir = data_dir / "frontend" / "absentee"
+            out_dir.mkdir(parents=True)
+
+            unchanged = out_dir / "unchanged.json"
+            unchanged.write_bytes(b'{"a":1}')
+            unchanged_md5 = hashlib.md5(b'{"a":1}').hexdigest()
+
+            changed = out_dir / "changed.json"
+            changed.write_bytes(b'{"a":2}')
+
+            mp_unchanged = out_dir / "mp_unchanged.json"
+            mp_unchanged.write_bytes(b"0123456789")
+            old_ts = datetime(2026, 12, 19, 12, 0, tzinfo=UTC).timestamp()
+            os.utime(mp_unchanged, (old_ts, old_ts))
+
+            s3 = mock.MagicMock()
+            cf = mock.MagicMock()
+            paginator = mock.MagicMock()
+            paginator.paginate.return_value = [
+                {
+                    "Contents": [
+                        {
+                            "Key": "static/absentee/unchanged.json",
+                            "Size": len(b'{"a":1}'),
+                            "ETag": f'"{unchanged_md5}"',
+                            "LastModified": datetime(2026, 12, 18, 12, 0, tzinfo=UTC),
+                        },
+                        {
+                            "Key": "static/absentee/changed.json",
+                            "Size": len(b'{"a":2}'),
+                            "ETag": '"differenthash"',
+                            "LastModified": datetime(2026, 12, 20, 12, 0, tzinfo=UTC),
+                        },
+                        {
+                            "Key": "static/absentee/mp_unchanged.json",
+                            "Size": 10,
+                            "ETag": '"multipart-2"',
+                            "LastModified": datetime(2026, 12, 20, 12, 0, tzinfo=UTC),
+                        },
+                    ]
+                }
+            ]
+            s3.get_paginator.return_value = paginator
+
+            uploaded = upload_staged(
+                [],
+                data_dir=data_dir,
+                deploy_cfg=cfg,
+                sync_all=True,
+                dry_run=False,
+                s3_client=s3,
+                cf_client=cf,
+            )
+            self.assertEqual(uploaded, 1)
+            s3.upload_file.assert_called_once_with(
+                str(changed),
+                "staging-bkt",
+                "static/absentee/changed.json",
+                ExtraArgs={"CacheControl": "max-age=3600", "ContentType": "application/json"},
+            )
+            cf.create_invalidation.assert_called_once()
+
+            # When nothing changed, skips CloudFront invalidation
+            s3.reset_mock()
+            cf.reset_mock()
+            changed_md5 = hashlib.md5(b'{"a":2}').hexdigest()
+            paginator.paginate.return_value = [
+                {
+                    "Contents": [
+                        {
+                            "Key": "static/absentee/unchanged.json",
+                            "Size": len(b'{"a":1}'),
+                            "ETag": f'"{unchanged_md5}"',
+                            "LastModified": datetime(2026, 12, 18, 12, 0, tzinfo=UTC),
+                        },
+                        {
+                            "Key": "static/absentee/changed.json",
+                            "Size": len(b'{"a":2}'),
+                            "ETag": f'"{changed_md5}"',
+                            "LastModified": datetime(2026, 12, 18, 12, 0, tzinfo=UTC),
+                        },
+                        {
+                            "Key": "static/absentee/mp_unchanged.json",
+                            "Size": 10,
+                            "ETag": '"multipart-2"',
+                            "LastModified": datetime(2026, 12, 20, 12, 0, tzinfo=UTC),
+                        },
+                    ]
+                }
+            ]
+            uploaded_none = upload_staged(
+                [],
+                data_dir=data_dir,
+                deploy_cfg=cfg,
+                sync_all=True,
+                dry_run=False,
+                s3_client=s3,
+                cf_client=cf,
+            )
+            self.assertEqual(uploaded_none, 0)
+            s3.upload_file.assert_not_called()
+            cf.create_invalidation.assert_not_called()
 
 
 if __name__ == "__main__":

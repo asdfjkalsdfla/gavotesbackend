@@ -4,13 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import mimetypes
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import boto3
+from botocore.config import Config
 
 from gavote.common.config import (
     DeployConfig,
@@ -26,6 +30,77 @@ SUMMARY_LEVELS: tuple[tuple[str, str], ...] = (
 )
 
 DEFAULT_CACHE_CONTROL = "max-age=3600"
+DEFAULT_MAX_WORKERS = 10
+
+
+def _make_s3_client(region_name: str, max_workers: int = DEFAULT_MAX_WORKERS) -> Any:
+    return boto3.client(
+        "s3",
+        region_name=region_name,
+        config=Config(max_pool_connections=max(10, max_workers)),
+    )
+
+
+def _list_s3_objects(s3_client: Any, bucket: str, prefix: str) -> dict[str, dict[str, Any]]:
+    """Return a mapping of S3 key -> object summary dict under the given prefix."""
+    objects: dict[str, dict[str, Any]] = {}
+    paginator = s3_client.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            if key.endswith("/"):
+                continue
+            objects[key] = obj
+    return objects
+
+
+def _local_file_md5(path: Path) -> str:
+    digest = hashlib.md5()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _local_file_unchanged(path: Path, dst_obj: dict[str, Any] | None) -> bool:
+    if dst_obj is None:
+        return False
+    stat = path.stat()
+    dst_size = dst_obj.get("Size")
+    if dst_size is None or stat.st_size != dst_size:
+        return False
+    dst_etag = (dst_obj.get("ETag") or "").strip('"')
+    if dst_etag and "-" not in dst_etag:
+        return _local_file_md5(path) == dst_etag
+    dst_mtime = dst_obj.get("LastModified")
+    if dst_mtime is not None:
+        local_mtime = datetime.fromtimestamp(stat.st_mtime, tz=UTC)
+        return local_mtime <= dst_mtime
+    return False
+
+
+def _s3_object_unchanged(src_obj: dict[str, Any], dst_obj: dict[str, Any] | None) -> bool:
+    if dst_obj is None:
+        return False
+    src_size = src_obj.get("Size")
+    dst_size = dst_obj.get("Size")
+    if src_size is None or dst_size is None or src_size != dst_size:
+        return False
+    src_etag = (src_obj.get("ETag") or "").strip('"')
+    dst_etag = (dst_obj.get("ETag") or "").strip('"')
+    if src_etag and dst_etag:
+        if src_etag == dst_etag:
+            return True
+        # Multipart uploads have "<md5>-<parts>" ETags, which differ from single-part copy_object ETags.
+        if "-" in src_etag or "-" in dst_etag:
+            src_mtime = src_obj.get("LastModified")
+            dst_mtime = dst_obj.get("LastModified")
+            if src_mtime is not None and dst_mtime is not None and src_mtime <= dst_mtime:
+                return True
+        return False
+    src_mtime = src_obj.get("LastModified")
+    dst_mtime = dst_obj.get("LastModified")
+    return src_mtime is not None and dst_mtime is not None and src_mtime <= dst_mtime
 
 
 def _guess_content_type(path: str | Path) -> str:
@@ -134,83 +209,135 @@ def upload_staged(
     deploy_cfg: DeployConfig,
     sync_all: bool,
     dry_run: bool,
+    force: bool = False,
+    max_workers: int = DEFAULT_MAX_WORKERS,
     s3_client: Any = None,
     cf_client: Any = None,
 ) -> int:
-    """Upload staged files to the staging S3 bucket and invalidate CloudFront."""
+    """Upload changed staged files to the staging S3 bucket and invalidate CloudFront."""
     latest_bucket = deploy_cfg.require("s3_latest_bucket", "GAVOTE_S3_LATEST_BUCKET")
     cf_dist_id = deploy_cfg.require("cf_latest_dist_id", "GAVOTE_CF_LATEST_DIST_ID")
     frontend_dir = data_dir / "frontend"
 
     if sync_all and frontend_dir.is_dir():
-        files_to_upload = sorted(p for p in frontend_dir.rglob("*") if p.is_file() and p.name != ".DS_Store")
+        candidate_files = sorted(p for p in frontend_dir.rglob("*") if p.is_file() and p.name != ".DS_Store")
     else:
-        files_to_upload = staged_files
+        candidate_files = staged_files
 
     if not dry_run:
-        s3_client = s3_client or boto3.client("s3", region_name=deploy_cfg.aws_region)
+        s3_client = s3_client or _make_s3_client(deploy_cfg.aws_region, max_workers)
         cf_client = cf_client or boto3.client("cloudfront", region_name=deploy_cfg.aws_region)
 
-    for path in files_to_upload:
+    existing_objects: dict[str, dict[str, Any]] = {}
+    if not force and candidate_files and s3_client is not None:
+        existing_objects = _list_s3_objects(s3_client, latest_bucket, "static/")
+
+    to_upload: list[tuple[Path, str]] = []
+    skipped = 0
+    for path in candidate_files:
         rel = path.relative_to(frontend_dir).as_posix()
         key = f"static/{rel}"
-        extra_args = {
-            "CacheControl": DEFAULT_CACHE_CONTROL,
-            "ContentType": _guess_content_type(path),
-        }
-        if dry_run:
-            print(f"[dry-run] s3 upload {path} -> s3://{latest_bucket}/{key}")
-        else:
-            s3_client.upload_file(str(path), latest_bucket, key, ExtraArgs=extra_args)
-            print(f"Uploaded s3://{latest_bucket}/{key}")
+        if not force and _local_file_unchanged(path, existing_objects.get(key)):
+            skipped += 1
+            continue
+        to_upload.append((path, key))
 
-    _invalidate_cloudfront(cf_client, cf_dist_id, ["/static/*"], dry_run=dry_run)
-    return len(files_to_upload)
+    if dry_run:
+        for path, key in to_upload:
+            print(f"[dry-run] s3 upload {path} -> s3://{latest_bucket}/{key}")
+    elif to_upload:
+        def _upload_one(path: Path, key: str) -> str:
+            extra_args = {
+                "CacheControl": DEFAULT_CACHE_CONTROL,
+                "ContentType": _guess_content_type(path),
+            }
+            s3_client.upload_file(str(path), latest_bucket, key, ExtraArgs=extra_args)
+            return key
+
+        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(to_upload)))) as executor:
+            futures = [executor.submit(_upload_one, path, key) for path, key in to_upload]
+            for future in futures:
+                uploaded_key = future.result()
+                print(f"Uploaded s3://{latest_bucket}/{uploaded_key}")
+
+    if to_upload:
+        if not dry_run:
+            print(
+                f"Uploaded {len(to_upload)} file(s) to s3://{latest_bucket}/static/ ({skipped} unchanged)"
+            )
+        _invalidate_cloudfront(cf_client, cf_dist_id, ["/static/*"], dry_run=dry_run)
+    else:
+        print(f"No changes to upload to s3://{latest_bucket}/static/ ({skipped} unchanged)")
+
+    return len(to_upload)
 
 
 def promote_to_prod(
     *,
     deploy_cfg: DeployConfig,
     dry_run: bool,
+    force: bool = False,
+    max_workers: int = DEFAULT_MAX_WORKERS,
     s3_client: Any = None,
     cf_client: Any = None,
 ) -> int:
-    """Copy all objects under static/ from staging S3 bucket to production S3 and invalidate CloudFront."""
+    """Sync changed objects under static/ from staging S3 to production S3 and invalidate CloudFront."""
     latest_bucket = deploy_cfg.require("s3_latest_bucket", "GAVOTE_S3_LATEST_BUCKET")
     prod_bucket = deploy_cfg.require("s3_prod_bucket", "GAVOTE_S3_PROD_BUCKET")
     prod_cf_id = deploy_cfg.require("cf_prod_dist_id", "GAVOTE_CF_PROD_DIST_ID")
 
     if dry_run and s3_client is None:
-        print(f"[dry-run] s3 copy s3://{latest_bucket}/static/* -> s3://{prod_bucket}/static/*")
+        print(f"[dry-run] s3 sync s3://{latest_bucket}/static/ -> s3://{prod_bucket}/static/")
         _invalidate_cloudfront(cf_client, prod_cf_id, ["/*"], dry_run=True)
         return 0
 
-    s3_client = s3_client or boto3.client("s3", region_name=deploy_cfg.aws_region)
+    s3_client = s3_client or _make_s3_client(deploy_cfg.aws_region, max_workers)
     cf_client = cf_client or boto3.client("cloudfront", region_name=deploy_cfg.aws_region)
 
-    copied = 0
-    paginator = s3_client.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=latest_bucket, Prefix="static/"):
-        for obj in page.get("Contents", []):
-            key = obj["Key"]
-            if key.endswith("/"):
-                continue
-            if dry_run:
-                print(f"[dry-run] s3 copy s3://{latest_bucket}/{key} -> s3://{prod_bucket}/{key}")
-            else:
-                s3_client.copy_object(
-                    Bucket=prod_bucket,
-                    Key=key,
-                    CopySource={"Bucket": latest_bucket, "Key": key},
-                    MetadataDirective="REPLACE",
-                    CacheControl=DEFAULT_CACHE_CONTROL,
-                    ContentType=_guess_content_type(key),
-                )
-            copied += 1
+    src_objects = _list_s3_objects(s3_client, latest_bucket, "static/")
+    dst_objects = {} if force else _list_s3_objects(s3_client, prod_bucket, "static/")
 
-    print(f"Promoted {copied} object(s) from s3://{latest_bucket}/static/ to s3://{prod_bucket}/static/")
-    _invalidate_cloudfront(cf_client, prod_cf_id, ["/*"], dry_run=dry_run)
-    return copied
+    to_copy: list[str] = []
+    skipped = 0
+    for key in sorted(src_objects):
+        if not force and _s3_object_unchanged(src_objects[key], dst_objects.get(key)):
+            skipped += 1
+            continue
+        to_copy.append(key)
+
+    if dry_run:
+        for key in to_copy:
+            print(f"[dry-run] s3 copy s3://{latest_bucket}/{key} -> s3://{prod_bucket}/{key}")
+    elif to_copy:
+        def _copy_one(key: str) -> str:
+            s3_client.copy_object(
+                Bucket=prod_bucket,
+                Key=key,
+                CopySource={"Bucket": latest_bucket, "Key": key},
+                MetadataDirective="REPLACE",
+                CacheControl=DEFAULT_CACHE_CONTROL,
+                ContentType=_guess_content_type(key),
+            )
+            return key
+
+        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(to_copy)))) as executor:
+            futures = [executor.submit(_copy_one, key) for key in to_copy]
+            for future in futures:
+                future.result()
+
+    if to_copy:
+        print(
+            f"Promoted {len(to_copy)} object(s) from s3://{latest_bucket}/static/ "
+            f"to s3://{prod_bucket}/static/ ({skipped} unchanged)"
+        )
+        _invalidate_cloudfront(cf_client, prod_cf_id, ["/*"], dry_run=dry_run)
+    else:
+        print(
+            f"No changes to promote from s3://{latest_bucket}/static/ "
+            f"to s3://{prod_bucket}/static/ ({skipped} unchanged)"
+        )
+
+    return len(to_copy)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -244,12 +371,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Upload staged files to GAVOTE_S3_LATEST_BUCKET and invalidate staging CloudFront",
     )
+    p_stage.add_argument("--force", action="store_true", help="Upload all target files even if unchanged in S3")
     p_stage.add_argument("--dry-run", action="store_true", help="Print actions without modifying files or AWS")
     p_stage.add_argument("--config", default=None, help="Optional path to elections.json")
 
     p_promote = subparsers.add_parser(
         "promote",
-        help="Copy staging S3 bucket to production S3 bucket and invalidate production CloudFront",
+        help="Sync changed objects from staging S3 to production S3 and invalidate production CloudFront",
+    )
+    p_promote.add_argument(
+        "--force",
+        action="store_true",
+        help="Copy all objects even if unchanged in production S3",
     )
     p_promote.add_argument("--dry-run", action="store_true", help="Print AWS actions without executing them")
 
@@ -287,13 +420,14 @@ def main(argv: list[str] | None = None) -> None:
                     deploy_cfg=deploy_cfg,
                     sync_all=args.all,
                     dry_run=args.dry_run,
+                    force=args.force,
                 )
             except ValueError as exc:
                 parser.error(str(exc))
 
     elif args.action == "promote":
         try:
-            promote_to_prod(deploy_cfg=deploy_cfg, dry_run=args.dry_run)
+            promote_to_prod(deploy_cfg=deploy_cfg, dry_run=args.dry_run, force=args.force)
         except ValueError as exc:
             parser.error(str(exc))
 
