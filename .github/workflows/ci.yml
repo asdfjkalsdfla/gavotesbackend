@@ -1,62 +1,44 @@
-name: Deploy to Amazon ECS
+name: CI
 
 on:
   push:
     branches:
       - main
-
-env:
-  AWS_REGION: us-east-1
-  ECR_REPOSITORY: gavotes-backend
-  ECS_CLUSTER: gavotesbackendCluster
-  ECS_TASK_DEFINITION: .aws/ecs_gavotes_backend.json
-  CONTAINER_NAME: gavotes-backend
+  pull_request:
+    branches:
+      - main
 
 jobs:
-  deploy:
-    name: Deploy
+  lint-and-test:
+    name: Lint and Test
     runs-on: ubuntu-latest
-    environment: production
-    # These permissions are needed to interact with GitHub's OIDC Token endpoint.
-    permissions:
-      id-token: write
-      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-      - name: Configure AWS credentials for latest
-        uses: aws-actions/configure-aws-credentials@v6
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
         with:
-          role-to-assume: arn:aws:iam::123871754011:role/github-build-gavotesbackend
-          aws-region: us-east-1
-      - name: Login to Amazon ECR
-        id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v2
-      - name: Build, tag, and push image to Amazon ECR
-        id: build-image
-        env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          IMAGE_TAG: ${{ github.sha }}
+          enable-cache: true
+
+      - name: Install Python dependencies
+        run: uv sync --frozen
+
+      - name: Run Ruff lint
+        run: uv run ruff check src tests
+
+      - name: Run Python unit tests
+        run: uv run python -m unittest discover -s tests -v
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enable Corepack and install Node dependencies
         run: |
-          # Build a docker container and
-          # push it to ECR so that it can
-          # be deployed to ECS.
-          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG -t $ECR_REGISTRY/$ECR_REPOSITORY:latest .
-          docker push $ECR_REGISTRY/$ECR_REPOSITORY --all-tags
-          echo "image=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> $GITHUB_OUTPUT
+          corepack enable
+          pnpm install --frozen-lockfile
 
-      - name: Fill in the new image ID in the Amazon ECS task definition
-        id: task-def
-        uses: aws-actions/amazon-ecs-render-task-definition@v1
-        with:
-          task-definition: ${{ env.ECS_TASK_DEFINITION }}
-          container-name: ${{ env.CONTAINER_NAME }}
-          image: ${{ steps.build-image.outputs.image }}
-
-      - name: Deploy Amazon ECS task definition
-        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
-        with:
-          task-definition: ${{ steps.task-def.outputs.task-definition }}
-          service: ${{ env.ECS_SERVICE }}
-          cluster: ${{ env.ECS_CLUSTER }}
-          wait-for-service-stability: true
+      - name: Run Node tests
+        run: pnpm test

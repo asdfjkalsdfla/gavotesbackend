@@ -1,4 +1,13 @@
 {
+  "name": "gavote-backend",
+  "private": true,
+  "scripts": {
+    "pull-results": "node ./scripts/node/pullElectionResults.js",
+    "download-absentee": "node ./scripts/node/downloadAbsentee.mjs",
+    "simplify-geojson": "node ./scripts/node/simplifyGeoJSON.js",
+    "bbox-geojson": "node ./scripts/node/boundingBoxGeoJSON.js",
+    "test": "node --test tests/*.test.js"
+  },
   "dependencies": {
     "@turf/simplify": "^7.4.0",
     "@turf/turf": "^7.4.0",

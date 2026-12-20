@@ -1,10 +1,31 @@
-node_modules
-__pycache__
-venv
+# Dependencies & environments
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+.ruff_cache/
+
+# OS & local tooling
 .DS_Store
+.duckdb_extensions/
+tmp/
+
+# Local & generated data
 data/*
-voterHistory*
+!data/.gitkeep
 voters.db
-duckDB_test.py
-.duckdb_extensions
-.duckdb_extensions/*
+names.csv
+precinct_changes_*.csv
+
+# Local environment config (do not commit)
+.env
+.env.local
+
+# Privacy-sensitive local voter opt-out lists (do not commit)
+voterHistoryExclude*.txt
+config/voterHistoryExclude*.txt
+
+experiments/*
