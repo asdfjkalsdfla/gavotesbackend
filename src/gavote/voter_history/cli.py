@@ -8,7 +8,7 @@ import sys
 
 SUBCOMMANDS: dict[str, tuple[str, str]] = {
     "process": (
-        "Run PySpark voter history stages (profiles, clean, counties, history, elections, summarize, search)",
+        "Run DuckDB voter history stages (profiles, clean, counties, history, elections, summarize, search)",
         "gavote.voter_history.process:main",
     ),
     "overrides": (

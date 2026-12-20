@@ -23,6 +23,9 @@ class TestDeploy(unittest.TestCase):
 
             (abs_dir / "part-00000.txt").write_text('[{"state": 1}]', encoding="utf-8")
             (res_dir / "part-00000.txt").write_text('[{"county": "FULTON"}]', encoding="utf-8")
+            # Direct JSON file format produced by DuckDB summarizers
+            direct_file = data_dir / "electionResultsSummary" / "2026_general" / "statewide.json"
+            direct_file.write_text('[{"races": []}]', encoding="utf-8")
             (geo_dir / "GA_precincts_simple_2024.json").write_text("{}", encoding="utf-8")
             (geo_dir / "GA_precincts_id_to_name.csv").write_text("county,precinct\n", encoding="utf-8")
 
@@ -32,7 +35,16 @@ class TestDeploy(unittest.TestCase):
                 include_shapefiles=True,
                 dry_run=False,
             )
-            self.assertEqual(len(staged), 4)
+            self.assertEqual(len(staged), 5)
+            self.assertEqual(
+                (
+                    data_dir
+                    / "frontend"
+                    / "electionResults"
+                    / "electionResultsSummary-2026_general-state.json"
+                ).read_text(encoding="utf-8"),
+                '[{"races": []}]',
+            )
             self.assertEqual(
                 (data_dir / "frontend" / "absentee" / "absenteeSummary-2026_general-state.json").read_text(
                     encoding="utf-8"

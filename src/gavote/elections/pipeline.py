@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 
 from gavote.common.config import ElectionConfig, load_elections
-from gavote.common.spark import create_spark_session
+from gavote.common.duck import connect_duckdb
 from gavote.elections.absentee import AbsenteeBallots
 from gavote.elections.results import ElectionResults
 
@@ -43,7 +43,7 @@ def resolve_target_elections(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gavote summarize",
-        description="Summarize local Georgia election results and absentee ballots (PySpark).",
+        description="Summarize local Georgia election results and absentee ballots (DuckDB).",
     )
     parser.add_argument(
         "election_ids",
@@ -96,7 +96,7 @@ def main(argv: list[str] | None = None) -> None:
     except ValueError as exc:
         parser.error(str(exc))
 
-    spark = create_spark_session(app_name="GAVotesVisual", master="local")
+    con = connect_duckdb()
     gb_levels = [["county", "precinct"], ["county"], []]
 
     for election in targets:
@@ -105,7 +105,7 @@ def main(argv: list[str] | None = None) -> None:
                 print(f"Summarizing absentee ballots: {election.name}")
                 id_overrides = election.absentee_files_id_map or False
                 absentee = AbsenteeBallots(
-                    spark,
+                    con,
                     election.name,
                     election.date,
                     election.absentee_files,
@@ -121,7 +121,7 @@ def main(argv: list[str] | None = None) -> None:
             if election.results_download_file and election.results_precinct_name_to_map_file:
                 print(f"Summarizing election results: {election.name}")
                 results = ElectionResults(
-                    spark,
+                    con,
                     election.name,
                     election.date,
                     election.results_download_file,

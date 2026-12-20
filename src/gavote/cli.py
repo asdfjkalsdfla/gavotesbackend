@@ -46,7 +46,7 @@ COMMANDS: dict[str, tuple[str, str | None]] = {
         "gavote.elections.map_precincts:main",
     ),
     "summarize": (
-        "Summarize local election results and absentee ballots (PySpark)",
+        "Summarize local election results and absentee ballots (DuckDB)",
         "gavote.elections.pipeline:main",
     ),
     "deploy": (

@@ -1,16 +1,23 @@
+"""DuckDB voter history processing, cleaning, and DynamoDB export pipeline."""
+
+from __future__ import annotations
+
 import argparse
 import glob
+import gzip
 import json
 import os
 import shutil
+from collections.abc import Callable
+from datetime import date
+from pathlib import Path
+from typing import Any
 
-import pyspark.pandas as ps
-import pyspark.sql.functions as F
-from pyspark.sql import Window
-from pyspark.sql.types import IntegerType, StringType, StructField, StructType
+import duckdb
+import pyarrow as pa
 
 from gavote.common.config import find_excludes_file, load_elections
-from gavote.common.spark import create_spark_session as _create_spark_session
+from gavote.common.duck import connect_duckdb
 from gavote.voter_history.normalize import (
     extract_zip5,
     normalize_city_deterministic,
@@ -22,18 +29,12 @@ from gavote.voter_history.normalize import (
 VOTER_PROFILES_OUTPUT = "data/votehistory/dataVoters.parquet"
 VOTER_PROFILES_OUTPUT_TMP = "data/votehistory/dataVoters_tmp.parquet"
 VOTER_PROFILES_CLEAN_OUTPUT = "data/votehistory/dataVoters_clean.parquet"
+VOTER_HISTORY_PARQUET = "data/votehistory/data.parquet"
 OVERRIDES_DIR = "data/voterHistory_overrides"
 
 
-def create_spark_session():
-    return _create_spark_session(
-        app_name="GAVotesVisual",
-        master="local[6]",
-        driver_memory="8g",
-        executor_memory="8g",
-        max_result_size="4g",
-        bind_localhost=True,
-    )
+def _parquet_glob(path: str) -> str:
+    return os.path.join(path, "**", "*.parquet") if os.path.isdir(path) else path
 
 
 def _load_exclude_ids() -> list[int]:
@@ -42,545 +43,918 @@ def _load_exclude_ids() -> list[int]:
         return []
     with open(excludes_path, encoding="utf-8") as f:
         return [int(line.strip()) for line in f if line.strip()]
-        
 
 
+def _write_partitioned_parquet(
+    con: duckdb.DuckDBPyConnection,
+    sql_select: str,
+    dest_dir: str,
+    partition_col: str,
+    *,
+    dynamic_overwrite: bool = False,
+) -> None:
+    tmp_dir = f"{dest_dir}_tmp"
+    if os.path.exists(tmp_dir):
+        shutil.rmtree(tmp_dir)
+    os.makedirs(tmp_dir, exist_ok=True)
+    con.execute(
+        f"COPY ({sql_select}) TO '{tmp_dir}' "
+        f"(FORMAT PARQUET, PARTITION_BY ({partition_col}), OVERWRITE_OR_IGNORE)"
+    )
 
-def build_voter_profiles_from_absentee(spark, incremental=False):
-    """Build voter profiles from the absentee data files.
+    if dynamic_overwrite and os.path.exists(dest_dir):
+        for entry in os.listdir(tmp_dir):
+            src_part = os.path.join(tmp_dir, entry)
+            dst_part = os.path.join(dest_dir, entry)
+            if os.path.isdir(src_part):
+                if os.path.exists(dst_part):
+                    shutil.rmtree(dst_part)
+                shutil.move(src_part, dst_part)
+        shutil.rmtree(tmp_dir)
+    else:
+        if os.path.exists(dest_dir):
+            shutil.rmtree(dest_dir)
+        shutil.move(tmp_dir, dest_dir)
 
-    When incremental=True, only elections marked "new": True in the
-    elections list below are read, and the result is merged with the
-    existing VOTER_PROFILES_OUTPUT parquet instead of reprocessing every
-    election from scratch.
-    """
-    schema = StructType([StructField("CountyName", StringType(), True)]) \
-        .add("Voter Registration #", IntegerType(), True) \
-        .add("Last Name", StringType()) \
-        .add("First Name", StringType()) \
-        .add("Middle Name", StringType(), True) \
-        .add("Suffix", StringType(), True) \
-        .add("Street #", StringType()) \
-        .add("Street Name", StringType(), True) \
-        .add("Apt/Unit", StringType(), True) \
-        .add("City", StringType(), True) \
-        .add("State", StringType(), True) \
-        .add("Zip Code", StringType())
 
-    # Load elections and priorities from config/elections.json (single source of truth).
+def _register_distinct_transform(
+    con: duckdb.DuckDBPyConnection,
+    source_table: str,
+    col: str,
+    fn: Callable[[str | None], str | None],
+    map_table_name: str,
+) -> None:
+    """Apply a Python normalizer once per distinct value and register a DuckDB Arrow lookup table."""
+    raw_vals = [
+        r[0]
+        for r in con.execute(
+            f'SELECT DISTINCT "{col}" FROM {source_table} WHERE "{col}" IS NOT NULL'
+        ).fetchall()
+    ]
+    mapped_vals = [fn(v) for v in raw_vals]
+    tbl = pa.table(
+        {
+            "raw_val": pa.array(raw_vals, type=pa.string()),
+            "norm_val": pa.array(mapped_vals, type=pa.string()),
+        }
+    )
+    con.register(map_table_name, tbl)
+
+
+def _initcap(val: str | None) -> str | None:
+    if val is None:
+        return None
+    return val.title()
+
+
+def build_voter_profiles_from_absentee(con: duckdb.DuckDBPyConnection, incremental: bool = False) -> None:
+    """Build voter profiles from absentee data files using DuckDB."""
     elections = [
         e for e in load_elections() if e.voter_history_priority is not None and e.absentee_files
     ]
     elections.sort(key=lambda e: e.voter_history_priority or 0.0, reverse=True)
 
-    dfAll = None
+    union_parts: list[str] = []
+    params: list[Any] = []
     for election in elections:
         if incremental and not election.voter_history_new:
             continue
         files = sorted(glob.glob(os.path.join(election.absentee_files, "*.csv")))
         if not files:
             continue
-        dfNew = spark.read.options(delimiter=",", header=True, dateFormat="yyyyMMdd", ignoreTrailingWhiteSpace=True) \
-            .schema(schema).csv(files)
-        dfNew = dfNew.withColumn("absenteeDataYear", F.lit(election.voter_history_priority))
-        if dfAll is None:
-            dfAll = dfNew
-        else:
-            dfAll = dfNew.unionByName(dfAll)
+        union_parts.append(
+            """
+            SELECT
+                TRY_CAST("Voter Registration #" AS INTEGER) AS id,
+                CAST(? AS DOUBLE) AS absenteeDataYear,
+                TRIM(CAST("Last Name" AS VARCHAR)) AS lastName,
+                TRIM(CAST("First Name" AS VARCHAR)) AS firstName,
+                TRIM(CAST("Middle Name" AS VARCHAR)) AS middleName,
+                TRIM(CAST("Suffix" AS VARCHAR)) AS "Suffix",
+                TRIM(CAST("Street #" AS VARCHAR)) AS streetNumber,
+                TRIM(CAST("Street Name" AS VARCHAR)) AS streetName,
+                TRIM(CAST("Apt/Unit" AS VARCHAR)) AS "Apt/Unit",
+                TRIM(CAST("City" AS VARCHAR)) AS city,
+                TRIM(CAST("State" AS VARCHAR)) AS state,
+                TRIM(CAST("Zip Code" AS VARCHAR)) AS zip,
+                TRIM(CAST(COALESCE("CountyName", "County") AS VARCHAR)) AS countyCurrent
+            FROM read_csv(?, delim=',', quote='"', escape='"', header=true, all_varchar=true, ignore_errors=true, union_by_name=true)
+            """
+        )
+        params.extend([float(election.voter_history_priority), files])
 
-    if incremental and dfAll is None:
+    if incremental and not union_parts:
         print("No new absentee files found since last run, skipping voter profile rebuild.")
         return
 
-    dfAll = dfAll.withColumnsRenamed({
-        "Voter Registration #": "id",
-        "First Name": "firstName",
-        "Middle Name": "middleName",
-        "Last Name": "lastName",
-        "Street #": "streetNumber",
-        "Street Name": "streetName",
-        "City": "city",
-        "State": "state",
-        "Zip Code": "zip",
-        "CountyName": "countyCurrent",
-    })
+    con.execute(f"CREATE OR REPLACE TEMP TABLE _vp_new AS {' UNION ALL '.join(union_parts)}", params)
 
-    dfAll = dfAll.withColumns({
-        "firstName": F.initcap(F.col("firstName")),
-        "middleName": F.initcap(F.col("middleName")),
-        "lastName": F.initcap(F.col("lastName")),
-        "streetName": F.initcap(F.col("streetName")),
-        "city": F.initcap(F.col("city")),
-        "zip": F.initcap(F.col("zip")),
-        "countyCurrent": F.initcap(F.col("countyCurrent")),
-    })
+    # Apply initcap once per distinct value on display columns
+    initcap_cols = ("firstName", "middleName", "lastName", "streetName", "city", "zip", "countyCurrent")
+    for col in initcap_cols:
+        _register_distinct_transform(con, "_vp_new", col, _initcap, f"_ic_{col}")
 
-    if incremental and os.path.exists(VOTER_PROFILES_OUTPUT):
-        dfExisting = spark.read.parquet(VOTER_PROFILES_OUTPUT)
-        dfAll = dfAll.unionByName(dfExisting)
-
-    # Pick exactly 1 canonical profile per voter ID (highest absenteeDataYear, deterministic tie-breaker)
-    w_latest = Window.partitionBy("id").orderBy(
-        F.col("absenteeDataYear").desc_nulls_last(),
-        F.col("countyCurrent").asc_nulls_last(),
-        F.col("city").asc_nulls_last(),
-        F.col("streetName").asc_nulls_last(),
-    )
-    dfVoterInfoFromAbsentee = (
-        dfAll.withColumn("_rn", F.row_number().over(w_latest))
-        .filter(F.col("_rn") == 1)
-        .drop("_rn")
+    con.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE _vp_formatted AS
+        SELECT
+            n.id,
+            n.absenteeDataYear,
+            ic_ln.norm_val AS lastName,
+            ic_fn.norm_val AS firstName,
+            ic_mn.norm_val AS middleName,
+            n."Suffix",
+            n.streetNumber,
+            ic_sn.norm_val AS streetName,
+            n."Apt/Unit",
+            ic_ct.norm_val AS city,
+            n.state,
+            ic_zp.norm_val AS zip,
+            ic_cc.norm_val AS countyCurrent
+        FROM _vp_new n
+        LEFT JOIN _ic_lastName ic_ln ON n.lastName = ic_ln.raw_val
+        LEFT JOIN _ic_firstName ic_fn ON n.firstName = ic_fn.raw_val
+        LEFT JOIN _ic_middleName ic_mn ON n.middleName = ic_mn.raw_val
+        LEFT JOIN _ic_streetName ic_sn ON n.streetName = ic_sn.raw_val
+        LEFT JOIN _ic_city ic_ct ON n.city = ic_ct.raw_val
+        LEFT JOIN _ic_zip ic_zp ON n.zip = ic_zp.raw_val
+        LEFT JOIN _ic_countyCurrent ic_cc ON n.countyCurrent = ic_cc.raw_val
+        """
     )
 
     if incremental and os.path.exists(VOTER_PROFILES_OUTPUT):
-        # Write to a temp location first since we're reading from
-        # VOTER_PROFILES_OUTPUT above; overwriting it directly would corrupt
-        # the source data mid-read.
-        if os.path.exists(VOTER_PROFILES_OUTPUT_TMP):
-            shutil.rmtree(VOTER_PROFILES_OUTPUT_TMP)
-        dfVoterInfoFromAbsentee.write.mode("overwrite").partitionBy("countyCurrent").parquet(VOTER_PROFILES_OUTPUT_TMP)
-        shutil.rmtree(VOTER_PROFILES_OUTPUT)
-        shutil.move(VOTER_PROFILES_OUTPUT_TMP, VOTER_PROFILES_OUTPUT)
+        existing_glob = _parquet_glob(VOTER_PROFILES_OUTPUT)
+        con.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE _vp_combined AS
+            SELECT * FROM _vp_formatted
+            UNION ALL BY NAME
+            SELECT * FROM read_parquet('{existing_glob}', hive_partitioning=true, union_by_name=true)
+            """
+        )
+        src_table = "_vp_combined"
     else:
-        dfVoterInfoFromAbsentee.write.mode("overwrite").partitionBy("countyCurrent").parquet(VOTER_PROFILES_OUTPUT)
+        src_table = "_vp_formatted"
 
-
-def load_voter_history_pre2023_to_parquet(spark):
-    expectedColumns = [
-        "County Number", "Registration Number", "Election Date", "Election Type",
-        "Party", "Absentee", "Provisional", "Supplemental",
-    ]
-
-    # Reading the whole glob in one shot forces Spark to bind every file's
-    # rows to a single shared column order (taken from whichever file it
-    # samples first) *positionally*, regardless of that file's own header
-    # order. Files here don't all use the same physical column order, so we
-    # read + normalize each file individually (each file's own header
-    # correctly determines its own column order) and union the results.
-    files = sorted(glob.glob("data/votehistory/data/*.csv"))
-    dfAll = None
-    for file in files:
-        dfFile = spark.read.options(delimiter=",", header=True, enforceSchema=False, ignoreTrailingWhiteSpace=True) \
-            .csv(file)
-
-        missing = [c for c in expectedColumns if c not in dfFile.columns]
-        if missing:
-            raise ValueError(f"{file} is missing expected column(s): {missing}")
-
-        dfFile = dfFile.select(
-            F.col("County Number").cast(IntegerType()).alias("county"),
-            F.col("Registration Number").cast(IntegerType()).alias("id"),
-            F.to_date(F.col("Election Date"), "yyyyMMdd").alias("election"),
-            F.col("Election Type").cast(IntegerType()).alias("Election Type"),
-            F.col("Party").alias("party"),
-            (F.col("Absentee") == "Y").alias("absentee"),
-            (F.col("Provisional") == "Y").alias("provisional"),
-            (F.col("Supplemental") == "Y").alias("supplemental"),
-        )
-        dfAll = dfFile if dfAll is None else dfAll.unionByName(dfFile)
-
-    dfAll.write.mode("overwrite").partitionBy("election").parquet("data/votehistory/data.parquet")
-
-
-def load_voter_history_2023_to_parquet(spark):
-    expectedColumns = [
-        "County Name", "Voter Registration Number", "Election Date", "Election Type",
-        "Party", "Ballot Style", "Absentee", "Provisional", "Supplemental",
-    ]
-
-    # See load_voter_history_pre2023_to_parquet: reading the whole glob at
-    # once binds every file's rows to one shared column order positionally,
-    # which silently corrupts files whose header order differs (e.g. some
-    # files here have "Election Date"/"County Name" swapped). Read + normalize
-    # each file individually instead.
-    files = sorted(glob.glob("data/votehistory/data/*.csv"))
-    dfAll = None
-    for file in files:
-        dfFile = spark.read.options(delimiter=",", header=True, enforceSchema=False, ignoreTrailingWhiteSpace=True) \
-            .csv(file)
-
-        missing = [c for c in expectedColumns if c not in dfFile.columns]
-        if missing:
-            raise ValueError(f"{file} is missing expected column(s): {missing}")
-
-        dfFile = dfFile.select(
-            F.col("County Name").alias("County Name"),
-            F.col("Voter Registration Number").cast(IntegerType()).alias("id"),
-            F.to_date(F.col("Election Date"), "MM/dd/yyyy").alias("election"),
-            F.col("Election Type").alias("Election Type Description"),
-            F.when(F.col("Party") == "DEMOCRAT", "D").when(F.col("Party") == "REPUBLICAN", "R").otherwise("").alias("party"),
-            F.col("Ballot Style").alias("Ballot Style"),
-            (F.col("Absentee") == "Y").alias("absentee"),
-            (F.col("Provisional") == "Y").alias("provisional"),
-            (F.col("Supplemental") == "Y").alias("supplemental"),
-        )
-        dfAll = dfFile if dfAll is None else dfAll.unionByName(dfFile)
-
-    # Overwrite only the election partition(s) present in dfAll so re-ingesting
-    # an updated election file (e.g. 2026_A-12601.zip) replaces that partition
-    # cleanly instead of appending duplicate rows.
-    spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
-    dfAll.write.mode("overwrite").partitionBy("election").parquet("data/votehistory/data.parquet")
-
-
-def clean_voter_profiles(spark, overrides_dir=OVERRIDES_DIR):
-    """Apply Tier 1 (deterministic USPS/casing/dedup), Tier 2 (TIGER/Line + ZIP city),
-    and Tier 3 (fuzzy cluster overrides) to dataVoters.parquet -> dataVoters_clean.parquet.
-
-    Preserves raw dataVoters.parquet untouched so override generation remains reproducible.
+    dedup_sql = f"""
+        SELECT * FROM {src_table}
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY id
+            ORDER BY
+                absenteeDataYear DESC NULLS LAST,
+                countyCurrent ASC NULLS LAST,
+                city ASC NULLS LAST,
+                streetName ASC NULLS LAST
+        ) = 1
     """
-    dfRaw = spark.read.parquet(VOTER_PROFILES_OUTPUT)
+    _write_partitioned_parquet(con, dedup_sql, VOTER_PROFILES_OUTPUT, "countyCurrent")
+    print(f"Wrote voter profiles to {VOTER_PROFILES_OUTPUT}")
 
-    # Deduplicate by voter id (fixes historical ties on max absenteeDataYear)
-    w_dedup = Window.partitionBy("id").orderBy(
-        F.col("absenteeDataYear").desc_nulls_last(),
-        F.col("countyCurrent").asc_nulls_last(),
-        F.col("city").asc_nulls_last(),
-        F.col("streetName").asc_nulls_last(),
+
+def load_voter_history_pre2023_to_parquet(con: duckdb.DuckDBPyConnection) -> None:
+    expected_columns = [
+        "County Number",
+        "Registration Number",
+        "Election Date",
+        "Election Type",
+        "Party",
+        "Absentee",
+        "Provisional",
+        "Supplemental",
+    ]
+    files = sorted(glob.glob("data/votehistory/data/*.csv"))
+    if not files:
+        raise FileNotFoundError("No CSV files found in data/votehistory/data/*.csv")
+
+    union_parts: list[str] = []
+    params: list[Any] = []
+    for file in files:
+        cols = [
+            r[0]
+            for r in con.execute(
+                "DESCRIBE SELECT * FROM read_csv(?, delim=',', quote='\"', escape='\"', header=true, all_varchar=true, ignore_errors=true)",
+                [file],
+            ).fetchall()
+        ]
+        missing = [c for c in expected_columns if c not in cols]
+        if missing:
+            raise ValueError(f"{file} is missing expected column(s): {missing}")
+
+        union_parts.append(
+            """
+            SELECT
+                TRY_CAST(TRIM("County Number") AS INTEGER) AS county,
+                TRY_CAST(TRIM("Registration Number") AS INTEGER) AS id,
+                TRY_STRPTIME(TRIM("Election Date"), '%Y%m%d')::DATE AS election,
+                TRY_CAST(TRIM("Election Type") AS INTEGER) AS "Election Type",
+                TRIM("Party") AS party,
+                (TRIM("Absentee") = 'Y') AS absentee,
+                (TRIM("Provisional") = 'Y') AS provisional,
+                (TRIM("Supplemental") = 'Y') AS supplemental
+            FROM read_csv(?, delim=',', quote='"', escape='"', header=true, all_varchar=true, ignore_errors=true)
+            """
+        )
+        params.append(file)
+
+    con.execute(f"CREATE OR REPLACE TEMP TABLE _vh_pre2023 AS {' UNION ALL '.join(union_parts)}", params)
+    _write_partitioned_parquet(con, "SELECT * FROM _vh_pre2023", VOTER_HISTORY_PARQUET, "election")
+    print(f"Wrote pre-2023 voter history to {VOTER_HISTORY_PARQUET}")
+
+
+def load_voter_history_2023_to_parquet(con: duckdb.DuckDBPyConnection) -> None:
+    expected_columns = [
+        "County Name",
+        "Voter Registration Number",
+        "Election Date",
+        "Election Type",
+        "Party",
+        "Ballot Style",
+        "Absentee",
+        "Provisional",
+        "Supplemental",
+    ]
+    files = sorted(glob.glob("data/votehistory/data/*.csv"))
+    if not files:
+        raise FileNotFoundError("No CSV files found in data/votehistory/data/*.csv")
+
+    union_parts: list[str] = []
+    params: list[Any] = []
+    for file in files:
+        cols = [
+            r[0]
+            for r in con.execute(
+                "DESCRIBE SELECT * FROM read_csv(?, delim=',', quote='\"', escape='\"', header=true, all_varchar=true, ignore_errors=true)",
+                [file],
+            ).fetchall()
+        ]
+        missing = [c for c in expected_columns if c not in cols]
+        if missing:
+            raise ValueError(f"{file} is missing expected column(s): {missing}")
+
+        union_parts.append(
+            """
+            SELECT
+                TRIM("County Name") AS "County Name",
+                TRY_CAST(TRIM("Voter Registration Number") AS INTEGER) AS id,
+                TRY_STRPTIME(TRIM("Election Date"), '%m/%d/%Y')::DATE AS election,
+                TRIM("Election Type") AS "Election Type Description",
+                CASE
+                    WHEN TRIM("Party") = 'DEMOCRAT' THEN 'D'
+                    WHEN TRIM("Party") = 'REPUBLICAN' THEN 'R'
+                    ELSE ''
+                END AS party,
+                TRIM("Ballot Style") AS "Ballot Style",
+                (TRIM("Absentee") = 'Y') AS absentee,
+                (TRIM("Provisional") = 'Y') AS provisional,
+                (TRIM("Supplemental") = 'Y') AS supplemental
+            FROM read_csv(?, delim=',', quote='"', escape='"', header=true, all_varchar=true, ignore_errors=true)
+            """
+        )
+        params.append(file)
+
+    con.execute(f"CREATE OR REPLACE TEMP TABLE _vh_2023 AS {' UNION ALL '.join(union_parts)}", params)
+    _write_partitioned_parquet(
+        con,
+        "SELECT * FROM _vh_2023",
+        VOTER_HISTORY_PARQUET,
+        "election",
+        dynamic_overwrite=True,
     )
-    df = (
-        dfRaw.withColumn("_rn", F.row_number().over(w_dedup))
-        .filter(F.col("_rn") == 1)
-        .drop("_rn")
+    print(f"Updated 2023+ voter history partitions in {VOTER_HISTORY_PARQUET}")
+
+
+def clean_voter_profiles(
+    con: duckdb.DuckDBPyConnection,
+    overrides_dir: str = OVERRIDES_DIR,
+) -> None:
+    """Apply Tier 1 (deterministic), Tier 2 (TIGER/ZIP), and Tier 3 (fuzzy) overrides."""
+    raw_glob = _parquet_glob(VOTER_PROFILES_OUTPUT)
+    con.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE _vp_dedup AS
+        SELECT *
+        FROM read_parquet('{raw_glob}', hive_partitioning=true, union_by_name=true)
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY id
+            ORDER BY
+                absenteeDataYear DESC NULLS LAST,
+                countyCurrent ASC NULLS LAST,
+                city ASC NULLS LAST,
+                streetName ASC NULLS LAST
+        ) = 1
+        """
     )
 
-    # Tier 1 deterministic UDFs (lambda wrappers avoid Spark type-hint eval warning)
-    udf_county = F.udf(lambda s: normalize_county(s), StringType())
-    udf_city = F.udf(lambda s: normalize_city_deterministic(s), StringType())
-    udf_street = F.udf(lambda s: normalize_street_deterministic(s), StringType())
-    udf_name = F.udf(lambda s: normalize_person_name(s), StringType())
-    udf_zip5 = F.udf(lambda s: extract_zip5(s), StringType())
+    # Apply Tier 1 Python normalizers once per distinct value (fast Arrow joins)
+    _register_distinct_transform(con, "_vp_dedup", "countyCurrent", normalize_county, "_t1_county")
+    _register_distinct_transform(con, "_vp_dedup", "city", normalize_city_deterministic, "_t1_city")
+    _register_distinct_transform(con, "_vp_dedup", "streetName", normalize_street_deterministic, "_t1_street")
+    _register_distinct_transform(con, "_vp_dedup", "zip", extract_zip5, "_t1_zip5")
+    _register_distinct_transform(con, "_vp_dedup", "firstName", normalize_person_name, "_t1_first")
+    _register_distinct_transform(con, "_vp_dedup", "middleName", normalize_person_name, "_t1_middle")
+    _register_distinct_transform(con, "_vp_dedup", "lastName", normalize_person_name, "_t1_last")
 
-    df = df.withColumns({
-        "countyCurrent": udf_county(F.col("countyCurrent")),
-        "city_t1": udf_city(F.col("city")),
-        "street_t1": udf_street(F.col("streetName")),
-        "zip5": udf_zip5(F.col("zip")),
-        "firstName": udf_name(F.col("firstName")),
-        "middleName": udf_name(F.col("middleName")),
-        "lastName": udf_name(F.col("lastName")),
-    })
+    con.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE _vp_t1 AS
+        SELECT
+            d.id,
+            d.absenteeDataYear,
+            ln.norm_val AS lastName,
+            fn.norm_val AS firstName,
+            mn.norm_val AS middleName,
+            d."Suffix",
+            d.streetNumber,
+            d."Apt/Unit",
+            d.state,
+            d.zip,
+            c.norm_val AS countyCurrent,
+            ct.norm_val AS city_t1,
+            st.norm_val AS street_t1,
+            z.norm_val AS zip5
+        FROM _vp_dedup d
+        LEFT JOIN _t1_county c ON d.countyCurrent = c.raw_val
+        LEFT JOIN _t1_city ct ON d.city = ct.raw_val
+        LEFT JOIN _t1_street st ON d.streetName = st.raw_val
+        LEFT JOIN _t1_zip5 z ON d.zip = z.raw_val
+        LEFT JOIN _t1_first fn ON d.firstName = fn.raw_val
+        LEFT JOIN _t1_middle mn ON d.middleName = mn.raw_val
+        LEFT JOIN _t1_last ln ON d.lastName = ln.raw_val
+        """
+    )
 
-    # Tier 2A: Recover blank / ZIP-in-city rows via (county, zip5) -> canonical_city
+    # Tier 2A: ZIP fallback for blank/ZIP-in-city rows
     zip_csv = os.path.join(overrides_dir, "zip_city_fallback.csv")
     if os.path.exists(zip_csv):
-        dfZipMap = (
-            spark.read.options(header=True)
-            .csv(zip_csv)
-            .select(
-                F.col("county").alias("_z_county"),
-                F.col("zip5").alias("_z_zip5"),
-                F.col("canonical_city").alias("_z_city"),
-            )
+        con.execute(
+            """
+            CREATE OR REPLACE TEMP TABLE _zip_map AS
+            SELECT county, zip5, canonical_city
+            FROM read_csv(?, header=true, all_varchar=true)
+            """,
+            [zip_csv],
         )
-        # Also prepare a zip5-only fallback for rare county/zip mismatches
-        dfZipOnly = (
-            spark.read.options(header=True)
-            .csv(zip_csv)
-            .withColumn("_cnt", F.col("voter_count").cast("long"))
-            .withColumn(
-                "_zrn",
-                F.row_number().over(Window.partitionBy("zip5").orderBy(F.col("_cnt").desc())),
-            )
-            .filter(F.col("_zrn") == 1)
-            .select(F.col("zip5").alias("_zo_zip5"), F.col("canonical_city").alias("_zo_city"))
+        con.execute(
+            """
+            CREATE OR REPLACE TEMP TABLE _zip_only AS
+            SELECT zip5, canonical_city
+            FROM read_csv(?, header=true, all_varchar=true)
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY zip5 ORDER BY TRY_CAST(voter_count AS BIGINT) DESC NULLS LAST
+            ) = 1
+            """,
+            [zip_csv],
         )
-        df = (
-            df.join(
-                F.broadcast(dfZipMap),
-                (df["countyCurrent"] == dfZipMap["_z_county"]) & (df["zip5"] == dfZipMap["_z_zip5"]),
-                how="left",
-            )
-            .join(F.broadcast(dfZipOnly), df["zip5"] == dfZipOnly["_zo_zip5"], how="left")
-            .withColumn("city_t1", F.coalesce(F.col("city_t1"), F.col("_z_city"), F.col("_zo_city")))
-            .drop("_z_county", "_z_zip5", "_z_city", "_zo_zip5", "_zo_city")
+        con.execute(
+            """
+            CREATE OR REPLACE TEMP TABLE _vp_t2a AS
+            SELECT
+                t.* EXCLUDE (city_t1),
+                COALESCE(t.city_t1, zm.canonical_city, zo.canonical_city) AS city_t1
+            FROM _vp_t1 t
+            LEFT JOIN _zip_map zm ON t.countyCurrent = zm.county AND t.zip5 = zm.zip5
+            LEFT JOIN _zip_only zo ON t.zip5 = zo.zip5
+            """
         )
+    else:
+        con.execute("CREATE OR REPLACE TEMP TABLE _vp_t2a AS SELECT * FROM _vp_t1")
 
-    # Tier 2A: Apply city typo overrides
+    # Tier 2A: City typo overrides
     city_csv = os.path.join(overrides_dir, "city_overrides.csv")
     if os.path.exists(city_csv):
-        dfCityMap = (
-            spark.read.options(header=True)
-            .csv(city_csv)
-            .select(
-                F.col("county").alias("_c_county"),
-                F.col("city_t1").alias("_c_city_t1"),
-                F.col("canonical_city").alias("_c_canon"),
-            )
-        )
-        df = (
-            df.join(
-                F.broadcast(dfCityMap),
-                (df["countyCurrent"] == dfCityMap["_c_county"]) & (df["city_t1"] == dfCityMap["_c_city_t1"]),
-                how="left",
-            )
-            .withColumn("city", F.coalesce(F.col("_c_canon"), F.col("city_t1")))
-            .drop("_c_county", "_c_city_t1", "_c_canon")
+        con.execute(
+            """
+            CREATE OR REPLACE TEMP TABLE _vp_city AS
+            SELECT
+                t.*,
+                COALESCE(cm.canonical_city, t.city_t1) AS city
+            FROM _vp_t2a t
+            LEFT JOIN read_csv(?, header=true, all_varchar=true) cm
+              ON t.countyCurrent = cm.county AND t.city_t1 = cm.city_t1
+            """,
+            [city_csv],
         )
     else:
-        df = df.withColumn("city", F.col("city_t1"))
+        con.execute("CREATE OR REPLACE TEMP TABLE _vp_city AS SELECT *, city_t1 AS city FROM _vp_t2a")
 
-    # Tier 2B (TIGER/Line) + Tier 3 (fuzzy cluster) street overrides
+    # Tier 2B/3: Street overrides
     street_csv = os.path.join(overrides_dir, "street_overrides.csv")
     if os.path.exists(street_csv):
-        dfStreetMap = (
-            spark.read.options(header=True)
-            .csv(street_csv)
-            .select(
-                F.col("county").alias("_s_county"),
-                F.col("city").alias("_s_city"),
-                F.col("street_t1").alias("_s_street_t1"),
-                F.col("canonical_street").alias("_s_canon"),
-            )
-        )
-        df = (
-            df.join(
-                F.broadcast(dfStreetMap),
-                (df["countyCurrent"] == dfStreetMap["_s_county"])
-                & (df["city"] == dfStreetMap["_s_city"])
-                & (df["street_t1"] == dfStreetMap["_s_street_t1"]),
-                how="left",
-            )
-            .withColumn("streetName", F.coalesce(F.col("_s_canon"), F.col("street_t1")))
-            .drop("_s_county", "_s_city", "_s_street_t1", "_s_canon")
+        con.execute(
+            """
+            CREATE OR REPLACE TEMP TABLE _vp_final AS
+            SELECT
+                t.* EXCLUDE (city_t1, street_t1, zip5),
+                COALESCE(sm.canonical_street, t.street_t1) AS streetName
+            FROM _vp_city t
+            LEFT JOIN read_csv(?, header=true, all_varchar=true) sm
+              ON t.countyCurrent = sm.county
+             AND t.city = sm.city
+             AND t.street_t1 = sm.street_t1
+            """,
+            [street_csv],
         )
     else:
-        df = df.withColumn("streetName", F.col("street_t1"))
+        con.execute(
+            """
+            CREATE OR REPLACE TEMP TABLE _vp_final AS
+            SELECT * EXCLUDE (city_t1, street_t1, zip5), street_t1 AS streetName
+            FROM _vp_city
+            """
+        )
 
-    df = df.drop("city_t1", "street_t1", "zip5")
-    df.write.mode("overwrite").partitionBy("countyCurrent").parquet(VOTER_PROFILES_CLEAN_OUTPUT)
+    _write_partitioned_parquet(
+        con, "SELECT * FROM _vp_final", VOTER_PROFILES_CLEAN_OUTPUT, "countyCurrent"
+    )
     print(f"Wrote cleaned voter profiles to {VOTER_PROFILES_CLEAN_OUTPUT}")
 
 
-def build_counties_json(spark, use_clean=True):
+def build_counties_json(
+    con: duckdb.DuckDBPyConnection,
+    use_clean: bool = True,
+    out_dir: str = "data/voterHistory/counties",
+) -> int:
     """Regenerate data/voterHistory/counties/<County>.json from voter profiles."""
-    source = VOTER_PROFILES_CLEAN_OUTPUT if (use_clean and os.path.exists(VOTER_PROFILES_CLEAN_OUTPUT)) else VOTER_PROFILES_OUTPUT
-    dfVoters = spark.read.parquet(source)
-    rows = (
-        dfVoters.filter(
-            F.col("countyCurrent").isNotNull()
-            & (F.trim(F.col("countyCurrent")) != "")
-            & F.col("city").isNotNull()
-            & (F.trim(F.col("city")) != "")
-        )
-        .groupBy("countyCurrent")
-        .agg(F.collect_set("city").alias("cities"))
-        .collect()
+    source = (
+        VOTER_PROFILES_CLEAN_OUTPUT
+        if (use_clean and os.path.exists(VOTER_PROFILES_CLEAN_OUTPUT))
+        else VOTER_PROFILES_OUTPUT
     )
-    out_dir = "data/voterHistory/counties"
+    src_glob = _parquet_glob(source)
+    rows = con.execute(
+        f"""
+        SELECT
+            countyCurrent,
+            LIST(DISTINCT city ORDER BY city) AS cities
+        FROM read_parquet('{src_glob}', hive_partitioning=true, union_by_name=true)
+        WHERE countyCurrent IS NOT NULL AND TRIM(countyCurrent) <> ''
+          AND city IS NOT NULL AND TRIM(city) <> ''
+        GROUP BY countyCurrent
+        ORDER BY countyCurrent
+        """
+    ).fetchall()
+
     os.makedirs(out_dir, exist_ok=True)
     for fpath in glob.glob(os.path.join(out_dir, "*.json")):
         os.remove(fpath)
-    for row in rows:
-        county = row["countyCurrent"]
-        cities = sorted(row["cities"])
+    for county, cities in rows:
         with open(os.path.join(out_dir, f"{county}.json"), "w", encoding="utf-8") as f:
-            json.dump({"cities": cities, "id": county}, f)
+            json.dump({"cities": list(cities), "id": county}, f)
     print(f"Wrote {len(rows)} county JSON files to {out_dir}")
+    return len(rows)
 
 
-def build_voter_history(spark, use_clean=True):
-    excludeIds = _load_exclude_ids()
+def _fmt_date(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, date):
+        return val.isoformat()
+    return str(val)
 
+
+def _write_sharded_gzip_jsonl(
+    cursor: duckdb.DuckDBPyConnection,
+    out_dir: str,
+    row_to_item: Callable[[tuple[Any, ...]], dict[str, Any] | None],
+    *,
+    rows_per_shard: int = 250_000,
+    fetch_batch: int = 25_000,
+) -> int:
+    """Stream DuckDB query rows into gzipped DynamoDB JSON shards (`part-XXXXX.json.gz`)."""
+    out_path = Path(out_dir)
+    if out_path.exists():
+        shutil.rmtree(out_path)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    shard_idx = 0
+    rows_in_shard = 0
+    total_written = 0
+    gz_file = None
+
+    try:
+        while True:
+            batch = cursor.fetchmany(fetch_batch)
+            if not batch:
+                break
+            lines: list[str] = []
+            for row in batch:
+                item = row_to_item(row)
+                if item is None:
+                    continue
+                lines.append(json.dumps({"Item": item}, separators=(",", ":")) + "\n")
+                rows_in_shard += 1
+                total_written += 1
+
+                if gz_file is None:
+                    gz_file = gzip.open(
+                        out_path / f"part-{shard_idx:05d}.json.gz", "wt", encoding="utf-8", compresslevel=6
+                    )
+                if rows_in_shard >= rows_per_shard:
+                    gz_file.writelines(lines)
+                    lines.clear()
+                    gz_file.close()
+                    gz_file = None
+                    shard_idx += 1
+                    rows_in_shard = 0
+
+            if lines:
+                if gz_file is None:
+                    gz_file = gzip.open(
+                        out_path / f"part-{shard_idx:05d}.json.gz", "wt", encoding="utf-8", compresslevel=6
+                    )
+                gz_file.writelines(lines)
+    finally:
+        if gz_file is not None:
+            gz_file.close()
+
+    return total_written
+
+
+def _voter_row_to_dynamo_item(row: tuple[Any, ...]) -> dict[str, Any]:
+    (
+        vid,
+        abs_year,
+        first_name,
+        middle_name,
+        last_name,
+        street_num,
+        street_name,
+        city,
+        state,
+        zip_code,
+        county_cur,
+        history,
+    ) = row
+    item: dict[str, Any] = {}
+    if vid is not None:
+        item["id"] = {"N": str(vid)}
+    if abs_year is not None:
+        item["absenteeDataYear"] = {"N": str(float(abs_year))}
+    for key, val in (
+        ("firstName", first_name),
+        ("middleName", middle_name),
+        ("lastName", last_name),
+        ("streetNumber", street_num),
+        ("streetName", street_name),
+        ("city", city),
+        ("state", state),
+        ("zip", zip_code),
+        ("countyCurrent", county_cur),
+    ):
+        if val is not None:
+            item[key] = {"S": str(val)}
+
+    if history is not None:
+        hist_list: list[dict[str, Any]] = []
+        for h in history:
+            m: dict[str, Any] = {}
+            if h.get("election") is not None:
+                m["election"] = {"S": _fmt_date(h["election"])}
+            if h.get("county") is not None:
+                m["county"] = {"N": str(h["county"])}
+            if h.get("party") is not None:
+                m["party"] = {"S": str(h["party"])}
+            if h.get("absentee") is not None:
+                m["absentee"] = {"BOOL": bool(h["absentee"])}
+            if h.get("provisional") is not None:
+                m["provisional"] = {"BOOL": bool(h["provisional"])}
+            if h.get("supplemental") is not None:
+                m["supplemental"] = {"BOOL": bool(h["supplemental"])}
+            hist_list.append({"M": m})
+        item["voterHistory"] = {"L": hist_list}
+    return item
+
+
+def _street_row_to_dynamo_item(row: tuple[Any, ...]) -> dict[str, Any]:
+    county_cur, city, street_name, voters = row
+    key_parts = [p for p in (county_cur, city, street_name) if p is not None]
+    item: dict[str, Any] = {"id": {"S": "_".join(key_parts)}}
+    if county_cur is not None and county_cur.strip():
+        item["countyCurrent"] = {"S": county_cur}
+    if city is not None and city.strip():
+        item["city"] = {"S": city}
+    if street_name is not None and street_name.strip():
+        item["streetName"] = {"S": street_name}
+
+    if voters:
+        voter_list: list[dict[str, Any]] = []
+        for v in voters:
+            m: dict[str, Any] = {}
+            if v.get("id") is not None:
+                m["id"] = {"N": str(v["id"])}
+            if v.get("firstName") is not None and str(v["firstName"]).strip():
+                m["firstName"] = {"S": str(v["firstName"])}
+            if v.get("lastName") is not None and str(v["lastName"]).strip():
+                m["lastName"] = {"S": str(v["lastName"])}
+            if v.get("electionLastVoted") is not None:
+                last_str = _fmt_date(v["electionLastVoted"])
+                if last_str and last_str.strip():
+                    m["electionLastVoted"] = {"S": last_str}
+            voter_list.append({"M": m})
+        item["voters"] = {"L": voter_list}
+    return item
+
+
+def _city_row_to_dynamo_item(row: tuple[Any, ...]) -> dict[str, Any]:
+    county_cur, city, streets = row
+    key_parts = [p for p in (county_cur, city) if p is not None]
+    item: dict[str, Any] = {"id": {"S": "_".join(key_parts)}}
+    if county_cur is not None and county_cur.strip():
+        item["countyCurrent"] = {"S": county_cur}
+    if city is not None and city.strip():
+        item["city"] = {"S": city}
+    clean_streets = [s for s in (streets or []) if s is not None and str(s).strip()]
+    if clean_streets:
+        item["streets"] = {"SS": clean_streets}
+    return item
+
+
+def build_voter_history(con: duckdb.DuckDBPyConnection, use_clean: bool = True) -> None:
+    """Build gzipped DynamoDB JSON exports for voters, streets, and cities."""
+    exclude_ids = _load_exclude_ids()
     profiles_path = (
         VOTER_PROFILES_CLEAN_OUTPUT
         if (use_clean and os.path.exists(VOTER_PROFILES_CLEAN_OUTPUT))
         else VOTER_PROFILES_OUTPUT
     )
     print(f"Building voter history DynamoDB exports from {profiles_path}...")
-    dfVoterInfoFromAbsentee = spark.read.parquet(profiles_path)
-    dfVoterInfoFromAbsentee = dfVoterInfoFromAbsentee.filter(~F.col("id").isin(excludeIds))
-    df = spark.read.parquet("data/votehistory/data.parquet")
+    profiles_glob = _parquet_glob(profiles_path)
+    history_glob = _parquet_glob(VOTER_HISTORY_PARQUET)
 
-    dfWithAllGrouped = df.groupBy("id").agg(
-        F.collect_list(F.struct("election", "county", "party", "absentee", "provisional", "supplemental")).alias("voterHistory")
-    ).cache()
+    con.register("_excludes", pa.table({"id": pa.array(exclude_ids, type=pa.int32())}))
+    con.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE _vh_voters AS
+        SELECT *
+        FROM read_parquet('{profiles_glob}', hive_partitioning=true, union_by_name=true)
+        WHERE id NOT IN (SELECT id FROM _excludes)
+        """
+    )
 
-    dfWithAll = dfVoterInfoFromAbsentee.join(dfWithAllGrouped, "id", how="left")
-    # dfWithAll.write.mode("overwrite").json("./data/voterHistory/test.json")
-
-    # Generate DynamoDB JSON format compressed with Gzip
-    def history_item(h):
-        return F.struct(
-            F.struct(
-                F.when(h["election"].isNotNull(), F.struct(h["election"].cast("string").alias("S"))).alias("election"),
-                F.when(h["county"].isNotNull(), F.struct(h["county"].cast("string").alias("N"))).alias("county"),
-                F.when(h["party"].isNotNull(), F.struct(h["party"].alias("S"))).alias("party"),
-                F.when(h["absentee"].isNotNull(), F.struct(h["absentee"].alias("BOOL"))).alias("absentee"),
-                F.when(h["provisional"].isNotNull(), F.struct(h["provisional"].alias("BOOL"))).alias("provisional"),
-                F.when(h["supplemental"].isNotNull(), F.struct(h["supplemental"].alias("BOOL"))).alias("supplemental"),
-            ).alias("M")
+    # 1. Voters table export
+    voters_cursor = con.execute(
+        f"""
+        WITH grouped_hist AS (
+            SELECT
+                id,
+                LIST({{
+                    'election': election,
+                    'county': county,
+                    'party': party,
+                    'absentee': absentee,
+                    'provisional': provisional,
+                    'supplemental': supplemental
+                }}) AS voterHistory
+            FROM read_parquet('{history_glob}', hive_partitioning=true, union_by_name=true)
+            GROUP BY id
         )
-
-    item_struct = F.struct(
-        F.when(F.col("id").isNotNull(), F.struct(F.col("id").cast("string").alias("N"))).alias("id"),
-        F.when(F.col("absenteeDataYear").isNotNull(), F.struct(F.col("absenteeDataYear").cast("string").alias("N"))).alias("absenteeDataYear"),
-        F.when(F.col("firstName").isNotNull(), F.struct(F.col("firstName").alias("S"))).alias("firstName"),
-        F.when(F.col("middleName").isNotNull(), F.struct(F.col("middleName").alias("S"))).alias("middleName"),
-        F.when(F.col("lastName").isNotNull(), F.struct(F.col("lastName").alias("S"))).alias("lastName"),
-        F.when(F.col("streetNumber").isNotNull(), F.struct(F.col("streetNumber").alias("S"))).alias("streetNumber"),
-        F.when(F.col("streetName").isNotNull(), F.struct(F.col("streetName").alias("S"))).alias("streetName"),
-        F.when(F.col("city").isNotNull(), F.struct(F.col("city").alias("S"))).alias("city"),
-        F.when(F.col("state").isNotNull(), F.struct(F.col("state").alias("S"))).alias("state"),
-        F.when(F.col("zip").isNotNull(), F.struct(F.col("zip").alias("S"))).alias("zip"),
-        F.when(F.col("countyCurrent").isNotNull(), F.struct(F.col("countyCurrent").alias("S"))).alias("countyCurrent"),
-        F.when(F.col("voterHistory").isNotNull(), F.struct(F.transform(F.col("voterHistory"), history_item).alias("L"))).alias("voterHistory"),
-    ).alias("Item")
-
-    dfDynamo = dfWithAll.select(item_struct)
-    dfDynamo.write.mode("overwrite").option("compression", "gzip").json("./data/voterHistory/voters_dynamodb.json.gz")
-
-
-    dfLastVoted = df.groupby("id").agg(F.max(F.col("election")).alias("electionLastVoted"))
-    dfVoterWithLast = dfVoterInfoFromAbsentee.join(dfLastVoted, "id", how="left")
-
-    dfVotersByCityStreet = dfVoterWithLast.groupBy(["countyCurrent", "city", "streetName"]).agg(
-        F.collect_list(F.struct("id", "firstName", "lastName", "electionLastVoted")).alias("voters")
+        SELECT
+            v.id,
+            v.absenteeDataYear,
+            v.firstName,
+            v.middleName,
+            v.lastName,
+            v.streetNumber,
+            v.streetName,
+            v.city,
+            v.state,
+            v.zip,
+            v.countyCurrent,
+            h.voterHistory
+        FROM _vh_voters v
+        LEFT JOIN grouped_hist h ON v.id = h.id
+        """
     )
-    # dfVotersByCityStreet.write.mode("overwrite").json("./data/voterHistory/county_city_street.json")
+    n_voters = _write_sharded_gzip_jsonl(
+        voters_cursor,
+        "./data/voterHistory/voters_dynamodb.json.gz",
+        _voter_row_to_dynamo_item,
+    )
+    print(f"Wrote {n_voters:,} voter DynamoDB items")
 
-    def voter_item(v):
-        return F.struct(
-            F.struct(
-                F.when(v["id"].isNotNull(), F.struct(v["id"].cast("string").alias("N"))).alias("id"),
-                F.when(v["firstName"].isNotNull() & (F.trim(v["firstName"]) != ""), F.struct(v["firstName"].alias("S"))).alias("firstName"),
-                F.when(v["lastName"].isNotNull() & (F.trim(v["lastName"]) != ""), F.struct(v["lastName"].alias("S"))).alias("lastName"),
-                F.when(v["electionLastVoted"].isNotNull() & (F.trim(v["electionLastVoted"].cast("string")) != ""), F.struct(v["electionLastVoted"].cast("string").alias("S"))).alias("electionLastVoted"),
-            ).alias("M")
+    # Shared last-voted table for streets & cities
+    con.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE _vh_voters_last AS
+        WITH last_voted AS (
+            SELECT id, MAX(election) AS electionLastVoted
+            FROM read_parquet('{history_glob}', hive_partitioning=true, union_by_name=true)
+            GROUP BY id
         )
-
-    street_item_struct = F.struct(
-        F.when(F.concat_ws("_", F.col("countyCurrent"), F.col("city"), F.col("streetName")).isNotNull(), F.struct(F.concat_ws("_", F.col("countyCurrent"), F.col("city"), F.col("streetName")).alias("S"))).alias("id"),
-        F.when(F.col("countyCurrent").isNotNull() & (F.trim(F.col("countyCurrent")) != ""), F.struct(F.col("countyCurrent").alias("S"))).alias("countyCurrent"),
-        F.when(F.col("city").isNotNull() & (F.trim(F.col("city")) != ""), F.struct(F.col("city").alias("S"))).alias("city"),
-        F.when(F.col("streetName").isNotNull() & (F.trim(F.col("streetName")) != ""), F.struct(F.col("streetName").alias("S"))).alias("streetName"),
-        F.when(F.col("voters").isNotNull() & (F.size(F.col("voters")) > 0), F.struct(F.transform(F.col("voters"), voter_item).alias("L"))).alias("voters"),
-    ).alias("Item")
-    dfVotersByCityStreetDynamo = dfVotersByCityStreet.select(street_item_struct)
-    dfVotersByCityStreetDynamo.write.mode("overwrite").option("compression", "gzip").json("./data/voterHistory/county_city_street_dynamodb.json.gz")
-
-    dfStreetsByCity = dfVoterWithLast.groupBy(["countyCurrent", "city"]).agg(
-        F.collect_set(F.col("streetName")).alias("streets")
-    )
-    # dfStreetsByCity.write.mode("overwrite").json("./data/voterHistory/county_city.json")
-
-    clean_streets = F.filter(F.col("streets"), lambda s: s.isNotNull() & (F.trim(s) != ""))
-
-    city_item_struct = F.struct(
-        F.when(F.concat_ws("_", F.col("countyCurrent"), F.col("city")).isNotNull(), F.struct(F.concat_ws("_", F.col("countyCurrent"), F.col("city")).alias("S"))).alias("id"),
-        F.when(F.col("countyCurrent").isNotNull() & (F.trim(F.col("countyCurrent")) != ""), F.struct(F.col("countyCurrent").alias("S"))).alias("countyCurrent"),
-        F.when(F.col("city").isNotNull() & (F.trim(F.col("city")) != ""), F.struct(F.col("city").alias("S"))).alias("city"),
-        F.when(F.size(clean_streets) > 0, F.struct(clean_streets.alias("SS"))).alias("streets"),
-    ).alias("Item")
-    dfStreetsByCityDynamo = dfStreetsByCity.select(city_item_struct)
-    dfStreetsByCityDynamo.write.mode("overwrite").option("compression", "gzip").json("./data/voterHistory/county_city_dynamodb.json.gz")
-
-
-def summarize_voter_history(spark):
-    def cnt_cond(cond):
-        return F.sum(F.when(cond, 1).otherwise(0))
-
-    excludeIds = _load_exclude_ids()
-
-    dfVoterInfoFromAbsentee = spark.read.parquet("data/votehistory/dataVoters.parquet")
-    dfVoterInfoFromAbsentee = dfVoterInfoFromAbsentee.filter(~F.col("id").isin(excludeIds))
-    df = spark.read.parquet("data/votehistory/data.parquet")
-    df = dfVoterInfoFromAbsentee.join(df, "id", how="left")
-
-    dfSummary = df.groupBy("id").agg(
-        F.count(F.col("id")).alias("totalElections"),
-        cnt_cond(F.col("party") == "D").alias("primaryElectionsD"),
-        cnt_cond(F.col("party") == "R").alias("primaryElectionsR"),
-        cnt_cond(F.col("party") == "NP").alias("primaryElectionsNP"),
-        F.sum(F.col("absentee").cast("long")).alias("absentee"),
-        F.sum(F.col("provisional").cast("long")).alias("provisional"),
-        F.sum(F.col("supplemental").cast("long")).alias("supplemental"),
-        F.max(F.col("election")).alias("lastElection"),
-    )
-    dfSummary = dfSummary.withColumn(
-        "inPerson",
-        F.col("totalElections") - F.col("absentee") - F.col("provisional") - F.col("supplemental")
-    ).cache()
-
-    dfSummary.filter(dfSummary["lastElection"] > "2024-01-01").show()
-    dfSummary.agg(F.mean(F.col("totalElections")).alias("totalElections")).show()
-
-
-def search_voter(last_name, first_name, city):
-    dfVoterInfoFromAbsentee = ps.read_parquet("data/votehistory/dataVoters.parquet", index_col="id")
-    result = dfVoterInfoFromAbsentee[
-        (dfVoterInfoFromAbsentee["lastName"] == last_name) &
-        (dfVoterInfoFromAbsentee["firstName"] == first_name) &
-        (dfVoterInfoFromAbsentee["city"] == city)
-    ]
-    print(result.head(10))
-
-
-def pull_election_history(spark=None):
-    dfVoterHistory = spark.read.option("mergeSchema", "true").parquet("data/votehistory/data.parquet").filter(F.col("election").isNotNull())
-    dfVoterElectionTypes = spark.read.options(header=True, delimiter=",").csv("data/votehistory/codes.txt")
-
-    dfCodes = dfVoterElectionTypes.withColumn("electionType", F.col("electionType").cast(IntegerType()))
-
-    has_et = "Election Type" in dfVoterHistory.columns
-    has_etd = "Election Type Description" in dfVoterHistory.columns
-
-    et_col = F.min(F.col("Election Type")).cast(IntegerType()) if has_et else F.lit(None).cast(IntegerType())
-    etd_col = F.min(F.col("Election Type Description")) if has_etd else F.lit(None)
-
-    # Aggregate by election date first across voter records
-    votersByElection = dfVoterHistory.groupBy("election").agg(
-        F.count("id").alias("voters"),
-        et_col.alias("raw_electionType"),
-        etd_col.alias("raw_electionTypeDesc"),
+        SELECT
+            v.id,
+            v.firstName,
+            v.lastName,
+            v.countyCurrent,
+            v.city,
+            v.streetName,
+            l.electionLastVoted
+        FROM _vh_voters v
+        LEFT JOIN last_voted l ON v.id = l.id
+        """
     )
 
-    # Post-aggregation coercion to common electionType
-    desc_to_code = F.when(F.trim(F.col("raw_electionTypeDesc")) == "GENERAL PRIMARY", 1) \
-        .when(F.trim(F.col("raw_electionTypeDesc")) == "GENERAL PRIMARY RUNOFF", 2) \
-        .when(F.trim(F.col("raw_electionTypeDesc")) == "GENERAL", 3) \
-        .when(F.trim(F.col("raw_electionTypeDesc")) == "GENERAL ELECTION RUNOFF", 4) \
-        .when(F.trim(F.col("raw_electionTypeDesc")).isin("SPECIAL ELECTION", "SPECIAL PRIMARY"), 5) \
-        .when(F.trim(F.col("raw_electionTypeDesc")).isin("SPECIAL RUNOFF", "SPECIAL ELECTION RUNOFF", "SPECIAL PRIMARY RUNOFF"), 6) \
-        .when(F.regexp_replace(F.trim(F.col("raw_electionTypeDesc")), "[- ]", "") == "NONPARTISAN", 7) \
-        .when(F.trim(F.col("raw_electionTypeDesc")) == "SPECIAL/NON-PARTISAN", 8) \
-        .when(F.trim(F.col("raw_electionTypeDesc")) == "RECALL", 9) \
-        .when(F.trim(F.col("raw_electionTypeDesc")) == "PPP", 10)
-
-    votersByElection = votersByElection.withColumn(
-        "electionType",
-        F.coalesce(F.col("raw_electionType"), desc_to_code)
+    # 2. Streets table export
+    streets_cursor = con.execute(
+        """
+        SELECT
+            countyCurrent,
+            city,
+            streetName,
+            LIST({
+                'id': id,
+                'firstName': firstName,
+                'lastName': lastName,
+                'electionLastVoted': electionLastVoted
+            }) AS voters
+        FROM _vh_voters_last
+        GROUP BY countyCurrent, city, streetName
+        """
     )
+    n_streets = _write_sharded_gzip_jsonl(
+        streets_cursor,
+        "./data/voterHistory/county_city_street_dynamodb.json.gz",
+        _street_row_to_dynamo_item,
+    )
+    print(f"Wrote {n_streets:,} street DynamoDB items")
 
-    votersByElection = votersByElection.join(dfCodes, "electionType", how="left")
+    # 3. Cities table export
+    cities_cursor = con.execute(
+        """
+        SELECT
+            countyCurrent,
+            city,
+            LIST(DISTINCT streetName) AS streets
+        FROM _vh_voters_last
+        GROUP BY countyCurrent, city
+        """
+    )
+    n_cities = _write_sharded_gzip_jsonl(
+        cities_cursor,
+        "./data/voterHistory/county_city_dynamodb.json.gz",
+        _city_row_to_dynamo_item,
+    )
+    print(f"Wrote {n_cities:,} city DynamoDB items")
 
-    votersByElection = votersByElection.withColumn("id", F.col("election").cast("string")) \
-                                       .withColumn("name", F.col("election").cast("string"))
 
-    dfStandard = votersByElection.select("id", "voters", "electionType", "name", "electionTypeName")
-    dfStandard.write.mode("overwrite").json("./data/voterHistory/elections.json")
+def summarize_voter_history(con: duckdb.DuckDBPyConnection) -> None:
+    exclude_ids = _load_exclude_ids()
+    con.register("_excludes", pa.table({"id": pa.array(exclude_ids, type=pa.int32())}))
+    profiles_glob = _parquet_glob(VOTER_PROFILES_OUTPUT)
+    history_glob = _parquet_glob(VOTER_HISTORY_PARQUET)
 
-    # Also emit one JSON file per election (replaces legacy splitVoterHistoryElections.js)
-    out_dir = "./data/voterHistory/elections"
-    os.makedirs(out_dir, exist_ok=True)
-    rows = dfStandard.select("id", "electionTypeName", "voters").collect()
-    for row in rows:
-        if not row["id"]:
-            continue
-        payload = {
-            "id": row["id"],
-            "electionTypeName": row["electionTypeName"],
-            "voters": row["voters"],
-        }
-        with open(os.path.join(out_dir, f"{row['id']}.json"), "w", encoding="utf-8") as f:
-            json.dump(payload, f)
-    print(f"Wrote {len(rows)} election JSON files to {out_dir}")
+    con.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE _vh_summary AS
+        SELECT
+            v.id,
+            COUNT(v.id) AS totalElections,
+            COUNT(*) FILTER (WHERE h.party = 'D') AS primaryElectionsD,
+            COUNT(*) FILTER (WHERE h.party = 'R') AS primaryElectionsR,
+            COUNT(*) FILTER (WHERE h.party = 'NP') AS primaryElectionsNP,
+            SUM(CAST(h.absentee AS BIGINT)) AS absentee,
+            SUM(CAST(h.provisional AS BIGINT)) AS provisional,
+            SUM(CAST(h.supplemental AS BIGINT)) AS supplemental,
+            MAX(h.election) AS lastElection
+        FROM read_parquet('{profiles_glob}', hive_partitioning=true, union_by_name=true) v
+        LEFT JOIN read_parquet('{history_glob}', hive_partitioning=true, union_by_name=true) h
+          ON v.id = h.id
+        WHERE v.id NOT IN (SELECT id FROM _excludes)
+        GROUP BY v.id
+        """
+    )
+    print(
+        con.execute(
+            """
+            SELECT *, totalElections - absentee - provisional - supplemental AS inPerson
+            FROM _vh_summary
+            WHERE lastElection > DATE '2024-01-01'
+            LIMIT 20
+            """
+        ).fetchdf()
+    )
+    print(con.execute("SELECT AVG(totalElections) AS avgTotalElections FROM _vh_summary").fetchdf())
+
+
+def search_voter(
+    last_name: str,
+    first_name: str,
+    city: str,
+    con: duckdb.DuckDBPyConnection | None = None,
+) -> None:
+    db = con if con is not None else connect_duckdb()
+    profiles_glob = _parquet_glob(VOTER_PROFILES_OUTPUT)
+    df = db.execute(
+        f"""
+        SELECT *
+        FROM read_parquet('{profiles_glob}', hive_partitioning=true, union_by_name=true)
+        WHERE lastName = ? AND firstName = ? AND city = ?
+        LIMIT 10
+        """,
+        [last_name, first_name, city],
+    ).fetchdf()
+    print(df)
+
+
+def pull_election_history(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    elections_out_dir: str = "./data/voterHistory/elections",
+    ndjson_out_path: str = "./data/voterHistory/elections.json",
+) -> list[dict[str, Any]]:
+    history_glob = _parquet_glob(VOTER_HISTORY_PARQUET)
+    cols = {
+        r[0]
+        for r in con.execute(
+            f"DESCRIBE SELECT * FROM read_parquet('{history_glob}', hive_partitioning=true, union_by_name=true)"
+        ).fetchall()
+    }
+    et_expr = 'CAST(MIN("Election Type") AS INTEGER)' if "Election Type" in cols else "CAST(NULL AS INTEGER)"
+    etd_expr = 'MIN("Election Type Description")' if "Election Type Description" in cols else "CAST(NULL AS VARCHAR)"
+
+    rows = con.execute(
+        f"""
+        WITH agg AS (
+            SELECT
+                election,
+                COUNT(id) AS voters,
+                {et_expr} AS raw_electionType,
+                {etd_expr} AS raw_electionTypeDesc
+            FROM read_parquet('{history_glob}', hive_partitioning=true, union_by_name=true)
+            WHERE election IS NOT NULL
+            GROUP BY election
+        ),
+        coerced AS (
+            SELECT
+                election,
+                voters,
+                COALESCE(
+                    raw_electionType,
+                    CASE
+                        WHEN TRIM(raw_electionTypeDesc) = 'GENERAL PRIMARY' THEN 1
+                        WHEN TRIM(raw_electionTypeDesc) = 'GENERAL PRIMARY RUNOFF' THEN 2
+                        WHEN TRIM(raw_electionTypeDesc) = 'GENERAL' THEN 3
+                        WHEN TRIM(raw_electionTypeDesc) = 'GENERAL ELECTION RUNOFF' THEN 4
+                        WHEN TRIM(raw_electionTypeDesc) IN ('SPECIAL ELECTION', 'SPECIAL PRIMARY') THEN 5
+                        WHEN TRIM(raw_electionTypeDesc) IN ('SPECIAL RUNOFF', 'SPECIAL ELECTION RUNOFF', 'SPECIAL PRIMARY RUNOFF') THEN 6
+                        WHEN REGEXP_REPLACE(TRIM(raw_electionTypeDesc), '[- ]', '', 'g') = 'NONPARTISAN' THEN 7
+                        WHEN TRIM(raw_electionTypeDesc) = 'SPECIAL/NON-PARTISAN' THEN 8
+                        WHEN TRIM(raw_electionTypeDesc) = 'RECALL' THEN 9
+                        WHEN TRIM(raw_electionTypeDesc) = 'PPP' THEN 10
+                        ELSE NULL
+                    END
+                ) AS electionType
+            FROM agg
+        ),
+        codes AS (
+            SELECT
+                CAST(electionType AS INTEGER) AS electionType,
+                electionTypeName
+            FROM read_csv('data/votehistory/codes.txt', header=true)
+        )
+        SELECT
+            strftime(c.election, '%Y-%m-%d') AS id,
+            c.voters,
+            c.electionType,
+            strftime(c.election, '%Y-%m-%d') AS name,
+            codes.electionTypeName
+        FROM coerced c
+        LEFT JOIN codes ON c.electionType = codes.electionType
+        ORDER BY c.election
+        """
+    ).fetchall()
+
+    os.makedirs(elections_out_dir, exist_ok=True)
+    ndjson_target = Path(ndjson_out_path)
+    if ndjson_target.is_dir():
+        shutil.rmtree(ndjson_target)
+    ndjson_target.parent.mkdir(parents=True, exist_ok=True)
+
+    records: list[dict[str, Any]] = []
+    with open(ndjson_target, "w", encoding="utf-8") as nf:
+        for eid, voters, etype, ename, etype_name in rows:
+            rec = {
+                "id": eid,
+                "voters": int(voters),
+                "electionType": etype,
+                "name": ename,
+                "electionTypeName": etype_name,
+            }
+            records.append(rec)
+            nf.write(json.dumps(rec) + "\n")
+
+            if eid:
+                with open(os.path.join(elections_out_dir, f"{eid}.json"), "w", encoding="utf-8") as ef:
+                    json.dump({"id": eid, "electionTypeName": etype_name, "voters": int(voters)}, ef)
+
+    print(f"Wrote {len(records)} election JSON files to {elections_out_dir}")
+    return records
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gavote voter-history process",
-        description="Run PySpark voter history processing stages.",
+        description="Run DuckDB voter history processing stages.",
     )
     sub = parser.add_subparsers(dest="stage", required=True)
 
@@ -609,28 +983,26 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
+    con = connect_duckdb()
 
     if args.stage == "search":
-        search_voter(args.last_name, args.first_name, args.city)
-        return
-
-    spark = create_spark_session()
-    if args.stage == "build-profiles":
-        build_voter_profiles_from_absentee(spark, incremental=args.incremental)
+        search_voter(args.last_name, args.first_name, args.city, con=con)
+    elif args.stage == "build-profiles":
+        build_voter_profiles_from_absentee(con, incremental=args.incremental)
     elif args.stage == "load-pre2023":
-        load_voter_history_pre2023_to_parquet(spark)
+        load_voter_history_pre2023_to_parquet(con)
     elif args.stage == "load-2023":
-        load_voter_history_2023_to_parquet(spark)
+        load_voter_history_2023_to_parquet(con)
     elif args.stage == "clean-profiles":
-        clean_voter_profiles(spark)
+        clean_voter_profiles(con)
     elif args.stage == "build-counties":
-        build_counties_json(spark)
+        build_counties_json(con)
     elif args.stage == "build-history":
-        build_voter_history(spark, use_clean=not args.raw)
+        build_voter_history(con, use_clean=not args.raw)
     elif args.stage == "pull-elections":
-        pull_election_history(spark)
+        pull_election_history(con)
     elif args.stage == "summarize":
-        summarize_voter_history(spark)
+        summarize_voter_history(con)
 
 
 if __name__ == "__main__":

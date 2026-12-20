@@ -59,17 +59,21 @@ def stage_elections(
                     results_out / f"electionResultsSummary-{election}-{suffix}.json",
                 ),
             ]
-            for src_dir, dest_file in sources:
-                if not src_dir.is_dir():
-                    continue
-                parts = sorted(src_dir.glob("part*.txt"))
-                if not parts:
+            for src_path, dest_file in sources:
+                if src_path.is_file():
+                    src_file = src_path
+                elif src_path.is_dir():
+                    parts = sorted(src_path.glob("part*.txt"))
+                    if not parts:
+                        continue
+                    src_file = parts[0]
+                else:
                     continue
                 if dry_run:
-                    print(f"[dry-run] cp {parts[0]} -> {dest_file}")
+                    print(f"[dry-run] cp {src_file} -> {dest_file}")
                 else:
-                    shutil.copy2(parts[0], dest_file)
-                    print(f"{parts[0]} -> {dest_file}")
+                    shutil.copy2(src_file, dest_file)
+                    print(f"{src_file} -> {dest_file}")
                 staged.append(dest_file)
 
     if include_shapefiles:

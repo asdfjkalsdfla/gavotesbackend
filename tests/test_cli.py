@@ -8,7 +8,7 @@ from contextlib import redirect_stdout
 
 from gavote.cli import main as cli_main
 from gavote.common.config import load_elections
-from gavote.common.spark import format_level_name
+from gavote.common.duck import format_level_name
 from gavote.elections.pipeline import resolve_target_elections
 
 
