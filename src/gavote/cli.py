@@ -61,6 +61,10 @@ COMMANDS: dict[str, tuple[str, str | None]] = {
         "Build empirical 2026 -> 2024 voter crosswalk and mapping",
         "gavote.geo.crosswalk_2026:main",
     ),
+    "demographics": (
+        "Build Census ACS 5-year precinct/county/state demographic JSONs",
+        "gavote.geo.demographics:main",
+    ),
     "voter-history": (
         "Voter history pipelines (process|overrides|fetch-tiger|deploy-dynamo|sync-current)",
         "gavote.voter_history.cli:main",
