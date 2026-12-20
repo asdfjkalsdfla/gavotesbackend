@@ -23,7 +23,7 @@ import re
 import duckdb
 import numpy as np
 import pandas as pd
-from thefuzz import fuzz
+from rapidfuzz import fuzz
 
 from gavote.common.normalization import (
     normalize_precinct_name as normalize_name,

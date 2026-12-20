@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Stage summarized election/absentee assets and deploy to S3/CloudFront."""
+"""Stage summarized election/absentee assets and deploy to S3/CloudFront via boto3."""
 
 from __future__ import annotations
 
 import argparse
+import mimetypes
 import shutil
-import subprocess
+import time
 from pathlib import Path
+from typing import Any
+
+import boto3
 
 from gavote.common.config import (
     DeployConfig,
@@ -21,12 +25,39 @@ SUMMARY_LEVELS: tuple[tuple[str, str], ...] = (
     ("county_precinct", "precinct"),
 )
 
+DEFAULT_CACHE_CONTROL = "max-age=3600"
 
-def _run_aws(cmd: list[str], *, dry_run: bool) -> None:
+
+def _guess_content_type(path: str | Path) -> str:
+    guessed, _ = mimetypes.guess_type(str(path))
+    if guessed:
+        return guessed
+    suffix = Path(path).suffix.lower()
+    if suffix == ".json":
+        return "application/json"
+    if suffix == ".csv":
+        return "text/csv"
+    return "application/octet-stream"
+
+
+def _invalidate_cloudfront(
+    cf_client: Any,
+    distribution_id: str,
+    paths: list[str],
+    *,
+    dry_run: bool,
+) -> None:
     if dry_run:
-        print(f"[dry-run] {' '.join(cmd)}")
+        print(f"[dry-run] CloudFront invalidate {distribution_id}: {paths}")
         return
-    subprocess.run(cmd, check=True)
+    cf_client.create_invalidation(
+        DistributionId=distribution_id,
+        InvalidationBatch={
+            "Paths": {"Quantity": len(paths), "Items": paths},
+            "CallerReference": f"gavote-{int(time.time() * 1000)}",
+        },
+    )
+    print(f"Created CloudFront invalidation for {distribution_id}: {paths}")
 
 
 def stage_elections(
@@ -36,7 +67,7 @@ def stage_elections(
     include_shapefiles: bool = False,
     dry_run: bool = False,
 ) -> list[Path]:
-    """Copy Spark part*.txt summary exports into data/frontend/ JSON files."""
+    """Copy summary JSON exports into data/frontend/ (supports direct .json and legacy part*.txt dirs)."""
     frontend_dir = data_dir / "frontend"
     absentee_out = frontend_dir / "absentee"
     results_out = frontend_dir / "electionResults"
@@ -103,83 +134,89 @@ def upload_staged(
     deploy_cfg: DeployConfig,
     sync_all: bool,
     dry_run: bool,
-) -> None:
+    s3_client: Any = None,
+    cf_client: Any = None,
+) -> int:
     """Upload staged files to the staging S3 bucket and invalidate CloudFront."""
     latest_bucket = deploy_cfg.require("s3_latest_bucket", "GAVOTE_S3_LATEST_BUCKET")
     cf_dist_id = deploy_cfg.require("cf_latest_dist_id", "GAVOTE_CF_LATEST_DIST_ID")
     frontend_dir = data_dir / "frontend"
 
-    if sync_all:
-        _run_aws(
-            ["aws", "s3", "sync", str(frontend_dir), f"s3://{latest_bucket}/static/"],
-            dry_run=dry_run,
-        )
+    if sync_all and frontend_dir.is_dir():
+        files_to_upload = sorted(p for p in frontend_dir.rglob("*") if p.is_file() and p.name != ".DS_Store")
     else:
-        for path in staged_files:
-            rel = path.relative_to(frontend_dir).as_posix()
-            _run_aws(
-                [
-                    "aws",
-                    "s3",
-                    "cp",
-                    str(path),
-                    f"s3://{latest_bucket}/static/{rel}",
-                    "--cache-control",
-                    "max-age=3600",
-                ],
-                dry_run=dry_run,
-            )
+        files_to_upload = staged_files
 
-    _run_aws(
-        [
-            "aws",
-            "cloudfront",
-            "create-invalidation",
-            "--distribution-id",
-            cf_dist_id,
-            "--paths",
-            "/static/*",
-        ],
-        dry_run=dry_run,
-    )
+    if not dry_run:
+        s3_client = s3_client or boto3.client("s3", region_name=deploy_cfg.aws_region)
+        cf_client = cf_client or boto3.client("cloudfront", region_name=deploy_cfg.aws_region)
+
+    for path in files_to_upload:
+        rel = path.relative_to(frontend_dir).as_posix()
+        key = f"static/{rel}"
+        extra_args = {
+            "CacheControl": DEFAULT_CACHE_CONTROL,
+            "ContentType": _guess_content_type(path),
+        }
+        if dry_run:
+            print(f"[dry-run] s3 upload {path} -> s3://{latest_bucket}/{key}")
+        else:
+            s3_client.upload_file(str(path), latest_bucket, key, ExtraArgs=extra_args)
+            print(f"Uploaded s3://{latest_bucket}/{key}")
+
+    _invalidate_cloudfront(cf_client, cf_dist_id, ["/static/*"], dry_run=dry_run)
+    return len(files_to_upload)
 
 
-def promote_to_prod(*, deploy_cfg: DeployConfig, dry_run: bool) -> None:
-    """Sync staging S3 bucket to production S3 bucket and invalidate prod CloudFront."""
+def promote_to_prod(
+    *,
+    deploy_cfg: DeployConfig,
+    dry_run: bool,
+    s3_client: Any = None,
+    cf_client: Any = None,
+) -> int:
+    """Copy all objects under static/ from staging S3 bucket to production S3 and invalidate CloudFront."""
     latest_bucket = deploy_cfg.require("s3_latest_bucket", "GAVOTE_S3_LATEST_BUCKET")
     prod_bucket = deploy_cfg.require("s3_prod_bucket", "GAVOTE_S3_PROD_BUCKET")
     prod_cf_id = deploy_cfg.require("cf_prod_dist_id", "GAVOTE_CF_PROD_DIST_ID")
 
-    _run_aws(
-        [
-            "aws",
-            "s3",
-            "sync",
-            f"s3://{latest_bucket}/static",
-            f"s3://{prod_bucket}/static",
-            "--cache-control",
-            "max-age=3600",
-        ],
-        dry_run=dry_run,
-    )
-    _run_aws(
-        [
-            "aws",
-            "cloudfront",
-            "create-invalidation",
-            "--distribution-id",
-            prod_cf_id,
-            "--paths",
-            "/*",
-        ],
-        dry_run=dry_run,
-    )
+    if dry_run and s3_client is None:
+        print(f"[dry-run] s3 copy s3://{latest_bucket}/static/* -> s3://{prod_bucket}/static/*")
+        _invalidate_cloudfront(cf_client, prod_cf_id, ["/*"], dry_run=True)
+        return 0
+
+    s3_client = s3_client or boto3.client("s3", region_name=deploy_cfg.aws_region)
+    cf_client = cf_client or boto3.client("cloudfront", region_name=deploy_cfg.aws_region)
+
+    copied = 0
+    paginator = s3_client.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=latest_bucket, Prefix="static/"):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            if key.endswith("/"):
+                continue
+            if dry_run:
+                print(f"[dry-run] s3 copy s3://{latest_bucket}/{key} -> s3://{prod_bucket}/{key}")
+            else:
+                s3_client.copy_object(
+                    Bucket=prod_bucket,
+                    Key=key,
+                    CopySource={"Bucket": latest_bucket, "Key": key},
+                    MetadataDirective="REPLACE",
+                    CacheControl=DEFAULT_CACHE_CONTROL,
+                    ContentType=_guess_content_type(key),
+                )
+            copied += 1
+
+    print(f"Promoted {copied} object(s) from s3://{latest_bucket}/static/ to s3://{prod_bucket}/static/")
+    _invalidate_cloudfront(cf_client, prod_cf_id, ["/*"], dry_run=dry_run)
+    return copied
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gavote deploy",
-        description="Stage frontend summary JSONs and deploy to S3/CloudFront.",
+        description="Stage frontend summary JSONs and deploy to S3/CloudFront via boto3.",
     )
     subparsers = parser.add_subparsers(dest="action", required=True)
 
@@ -212,9 +249,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_promote = subparsers.add_parser(
         "promote",
-        help="Sync staging S3 bucket to production S3 bucket and invalidate production CloudFront",
+        help="Copy staging S3 bucket to production S3 bucket and invalidate production CloudFront",
     )
-    p_promote.add_argument("--dry-run", action="store_true", help="Print AWS commands without executing them")
+    p_promote.add_argument("--dry-run", action="store_true", help="Print AWS actions without executing them")
 
     return parser
 

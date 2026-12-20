@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 
 import pandas as pd
-from thefuzz import process
+from rapidfuzz import process
 
 from gavote.common.config import load_normalization_tables
 

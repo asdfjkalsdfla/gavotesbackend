@@ -76,32 +76,46 @@ class TestDeploy(unittest.TestCase):
             cf_latest_dist_id="CFSTAGE",
             cf_prod_dist_id="CFPROD",
         )
-        with mock.patch("gavote.deploy.subprocess.run") as mock_run:
-            upload_staged(
-                [Path("/data/frontend/absentee/absenteeSummary-2026_general-state.json")],
-                data_dir=Path("/data"),
-                deploy_cfg=cfg,
-                sync_all=False,
-                dry_run=False,
-            )
-            self.assertEqual(mock_run.call_count, 2)
-            self.assertEqual(
-                mock_run.call_args_list[0].args[0],
-                [
-                    "aws",
-                    "s3",
-                    "cp",
-                    "/data/frontend/absentee/absenteeSummary-2026_general-state.json",
-                    "s3://staging-bkt/static/absentee/absenteeSummary-2026_general-state.json",
-                    "--cache-control",
-                    "max-age=3600",
-                ],
-            )
+        s3 = mock.MagicMock()
+        cf = mock.MagicMock()
 
-        with mock.patch("gavote.deploy.subprocess.run") as mock_run:
-            promote_to_prod(deploy_cfg=cfg, dry_run=False)
-            self.assertEqual(mock_run.call_count, 2)
-            self.assertIn("s3://prod-bkt/static", mock_run.call_args_list[0].args[0])
+        count = upload_staged(
+            [Path("/data/frontend/absentee/absenteeSummary-2026_general-state.json")],
+            data_dir=Path("/data"),
+            deploy_cfg=cfg,
+            sync_all=False,
+            dry_run=False,
+            s3_client=s3,
+            cf_client=cf,
+        )
+        self.assertEqual(count, 1)
+        s3.upload_file.assert_called_once_with(
+            "/data/frontend/absentee/absenteeSummary-2026_general-state.json",
+            "staging-bkt",
+            "static/absentee/absenteeSummary-2026_general-state.json",
+            ExtraArgs={"CacheControl": "max-age=3600", "ContentType": "application/json"},
+        )
+        cf.create_invalidation.assert_called_once()
+        self.assertEqual(cf.create_invalidation.call_args.kwargs["DistributionId"], "CFSTAGE")
+
+        s3_prom = mock.MagicMock()
+        cf_prom = mock.MagicMock()
+        paginator = mock.MagicMock()
+        paginator.paginate.return_value = [
+            {"Contents": [{"Key": "static/absentee/a.json"}, {"Key": "static/shapeFiles/b.csv"}]}
+        ]
+        s3_prom.get_paginator.return_value = paginator
+
+        copied = promote_to_prod(deploy_cfg=cfg, dry_run=False, s3_client=s3_prom, cf_client=cf_prom)
+        self.assertEqual(copied, 2)
+        self.assertEqual(s3_prom.copy_object.call_count, 2)
+        self.assertEqual(s3_prom.copy_object.call_args_list[0].kwargs["Bucket"], "prod-bkt")
+        self.assertEqual(
+            s3_prom.copy_object.call_args_list[0].kwargs["CopySource"],
+            {"Bucket": "staging-bkt", "Key": "static/absentee/a.json"},
+        )
+        cf_prom.create_invalidation.assert_called_once()
+        self.assertEqual(cf_prom.create_invalidation.call_args.kwargs["DistributionId"], "CFPROD")
 
 
 if __name__ == "__main__":

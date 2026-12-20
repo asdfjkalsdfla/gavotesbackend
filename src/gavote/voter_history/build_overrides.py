@@ -32,7 +32,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 import duckdb
-import Levenshtein
+from rapidfuzz.distance import Indel, Levenshtein
 
 from gavote.common.config import get_project_root
 from gavote.voter_history.normalize import (
@@ -175,7 +175,7 @@ def find_unique_best_match(
             dist = Levenshtein.distance(query_low, cand_low)
             if dist > max_dist:
                 continue
-            ratio = Levenshtein.ratio(query_low, cand_low)
+            ratio = Indel.normalized_similarity(query_low, cand_low)
             if dist == 1 and ratio < min_ratio_short:
                 continue
             if dist == 2 and ratio < min_ratio_long:

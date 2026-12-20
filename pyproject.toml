@@ -6,6 +6,7 @@ build-backend = "hatchling.build"
 name = "gavote-backend"
 version = "0.1.0"
 description = "Georgia Votes backend data pipelines (elections, geospatial crosswalks, and voter history)"
+readme = "README.md"
 requires-python = ">=3.15.2,<3.16"
 dependencies = [
     "boto3>=1.43.126",
@@ -13,8 +14,7 @@ dependencies = [
     "numpy==2.5.3",
     "pandas>=2.3.3,<3.0",
     "pyarrow>=26.0.1",
-    "python-levenshtein>=0.27.5",
-    "thefuzz>=0.22.1",
+    "rapidfuzz>=3.14.0",
 ]
 
 [project.scripts]
