@@ -30,15 +30,11 @@ jobs:
       - name: Run Python unit tests
         run: uv run python -m unittest discover -s tests -v
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - name: Set up pnpm and install Node dependencies
+        uses: pnpm/setup@v3
         with:
-          node-version: "22"
-
-      - name: Enable Corepack and install Node dependencies
-        run: |
-          corepack enable
-          pnpm install --frozen-lockfile
+          cache: true
+          require-lockfile: true
 
       - name: Run Node tests
         run: pnpm test

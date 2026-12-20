@@ -19,5 +19,11 @@
     "shapefile": "^0.6.6",
     "xml2js": "^0.6.2"
   },
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "^26.15.0"
+    }
+  },
   "packageManager": "pnpm@12.18.0"
 }
