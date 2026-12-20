@@ -195,6 +195,18 @@ def list_frontend_elections(path: str | Path | None = None) -> list[str]:
     return [e.name for e in elections]
 
 
+def load_normalization_tables(path: str | Path | None = None) -> dict[str, Any]:
+    """Load static lookup tables from config/normalization_tables.json."""
+    tables_path = (
+        Path(path) if path is not None else get_project_root() / "config" / "normalization_tables.json"
+    )
+    with open(tables_path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a JSON object in {tables_path}")
+    return data
+
+
 def find_excludes_file(filename: str = "voterHistoryExcludes.txt") -> Path:
     """Locate the local gitignored voter opt-out excludes file."""
     env_path = os.environ.get("GAVOTE_VOTER_EXCLUDES_FILE")

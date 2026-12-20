@@ -9,46 +9,13 @@ from dataclasses import dataclass
 import pandas as pd
 from thefuzz import process
 
-# Match frontendHistory/src/content/counties/*.json IDs exactly.
-COUNTY_CANONICAL_MAP: dict[str, str] = {
-    "dekalb": "Dekalb",
-    "mcduffie": "Mcduffie",
-    "mcintosh": "Mcintosh",
-    "ben hill": "Ben Hill",
-    "benhill": "Ben Hill",
-    "jeff davis": "Jeff Davis",
-    "jeffdavis": "Jeff Davis",
-}
+from gavote.common.config import load_normalization_tables
 
-PRECINCT_ABBREV_MAP: dict[str, str] = {
-    "ST": "SAINT",
-    "CTR": "CENTER",
-    "COMM": "COMMUNITY",
-    "REC": "RECREATION",
-    "COMPX": "COMPLEX",
-    "ELEM": "ELEMENTARY",
-    "SCH": "SCHOOL",
-    "CH": "CHURCH",
-    "CHUR": "CHURCH",
-    "BLDG": "BUILDING",
-    "DEPT": "DEPARTMENT",
-    "RD": "ROAD",
-    "MT": "MOUNT",
-    "BAPT": "BAPTIST",
-    "METH": "METHODIST",
-    "PRESB": "PRESBYTERIAN",
-    "ADMIN": "ADMINISTRATION",
-    "SR": "SENIOR",
-    "JR": "JUNIOR",
-    "CO": "COUNTY",
-    "LIB": "LIBRARY",
-    "MEM": "MEMORIAL",
-    "ASSOC": "ASSOCIATION",
-    "N": "NORTH",
-    "S": "SOUTH",
-    "E": "EAST",
-    "W": "WEST",
-}
+_TABLES = load_normalization_tables()
+
+# Match frontendHistory/src/content/counties/*.json IDs exactly.
+COUNTY_CANONICAL_MAP: dict[str, str] = dict(_TABLES["county_canonical"])
+PRECINCT_ABBREV_MAP: dict[str, str] = dict(_TABLES["precinct_abbreviations"])
 
 
 def normalize_county_display(raw_name: str | None) -> str:
