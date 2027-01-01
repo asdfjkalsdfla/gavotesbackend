@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import tempfile
 import unittest
@@ -11,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from gavote.common.config import DeployConfig
-from gavote.deploy import promote_to_prod, stage_elections, upload_staged
+from gavote.deploy import promote_to_prod, split_precinct_json_by_county, stage_elections, upload_staged
 
 
 class TestDeploy(unittest.TestCase):
@@ -64,6 +65,93 @@ class TestDeploy(unittest.TestCase):
                 '[{"county": "FULTON"}]',
             )
             self.assertTrue((data_dir / "frontend" / "shapeFiles" / "GA_precincts_simple_2024.json").is_file())
+
+    def test_stage_elections_splits_precinct_and_demographics_by_county(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = Path(tmpdir)
+            res_dir = data_dir / "electionResultsSummary" / "2026_general"
+            abs_dir = data_dir / "absenteeSummary" / "2026_general"
+            demo_dir = data_dir / "frontend" / "demographics"
+            for d in (res_dir, abs_dir, demo_dir):
+                d.mkdir(parents=True)
+
+            (res_dir / "county_precinct.json").write_text(
+                json.dumps(
+                    [
+                        {"county": "FULTON", "precinct": "01A", "races": []},
+                        {"county": "FULTON", "precinct": "01B", "races": []},
+                        {"county": "BEN HILL", "precinct": "EAST", "races": []},
+                        {"county": "FAKECOUNTY", "precinct": "X", "races": []},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            (abs_dir / "county_precinct.json").write_text(
+                json.dumps(
+                    [
+                        {"county": "FULTON", "precinct": "01A", "votesByDay": []},
+                        {"county": "BEN HILL", "precinct": "EAST", "votesByDay": []},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            (demo_dir / "demographics-precinct-2024.json").write_text(
+                json.dumps(
+                    [
+                        {"id": "FULTON##01A", "county": "FULTON", "precinct": "01A", "pop": 1000},
+                        {"id": "BEN HILL##EAST", "county": "BEN HILL", "precinct": "EAST", "pop": 500},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            staged = stage_elections(
+                ["2026_general"],
+                data_dir=data_dir,
+                include_demographics=True,
+                dry_run=False,
+            )
+
+            # 2 statewide precinct files + 2 results county slices + 2 absentee county slices + 2 demo county slices
+            self.assertEqual(len(staged), 8)
+
+            fulton_res = (
+                data_dir
+                / "frontend"
+                / "electionResults"
+                / "byCounty"
+                / "electionResultsSummary-2026_general-precinct-FULTON.json"
+            )
+            ben_hill_res = (
+                data_dir
+                / "frontend"
+                / "electionResults"
+                / "byCounty"
+                / "electionResultsSummary-2026_general-precinct-BEN HILL.json"
+            )
+            fake_res = (
+                data_dir
+                / "frontend"
+                / "electionResults"
+                / "byCounty"
+                / "electionResultsSummary-2026_general-precinct-FAKECOUNTY.json"
+            )
+            self.assertEqual(len(json.loads(fulton_res.read_text(encoding="utf-8"))), 2)
+            self.assertEqual(len(json.loads(ben_hill_res.read_text(encoding="utf-8"))), 1)
+            self.assertFalse(fake_res.exists())
+
+            fulton_demo = (
+                data_dir / "frontend" / "demographics" / "byCounty" / "demographics-precinct-2024-FULTON.json"
+            )
+            self.assertEqual(json.loads(fulton_demo.read_text(encoding="utf-8"))[0]["pop"], 1000)
+
+            # Idempotent re-split preserves files cleanly
+            again = split_precinct_json_by_county(
+                res_dir / "county_precinct.json",
+                data_dir / "frontend" / "electionResults" / "byCounty",
+                "electionResultsSummary-2026_general-precinct",
+            )
+            self.assertEqual(len(again), 2)
 
     def test_upload_and_promote_fail_fast_without_env(self) -> None:
         empty_cfg = DeployConfig()

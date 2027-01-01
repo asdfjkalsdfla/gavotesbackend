@@ -616,6 +616,20 @@ def main(argv: list[str] | None = None) -> None:
             json.dump(rows, f, separators=(",", ":"))
         print(f"Wrote {len(rows):,} records -> {path}")
 
+    by_county_dir = out_dir / "byCounty"
+    by_county_dir.mkdir(parents=True, exist_ok=True)
+    prec_by_county: dict[str, list[dict[str, Any]]] = {}
+    for row in prec_rows:
+        county = str(row.get("county") or "").strip()
+        if not county or county == "FAKECOUNTY":
+            continue
+        prec_by_county.setdefault(county, []).append(row)
+    for county, rows in sorted(prec_by_county.items()):
+        county_path = by_county_dir / f"demographics-precinct-{args.mapYear}-{county}.json"
+        with open(county_path, "w", encoding="utf-8") as f:
+            json.dump(rows, f, separators=(",", ":"))
+    print(f"Wrote {len(prec_by_county)} per-county demographic files -> {by_county_dir}")
+
     st = state_rows[0]
     pop = st["pop"]
     print(

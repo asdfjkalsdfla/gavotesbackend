@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import mimetypes
 import shutil
 import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,7 +32,52 @@ SUMMARY_LEVELS: tuple[tuple[str, str], ...] = (
 )
 
 DEFAULT_CACHE_CONTROL = "max-age=3600"
-DEFAULT_MAX_WORKERS = 10
+DEFAULT_MAX_WORKERS = 24
+
+
+def split_precinct_json_by_county(
+    src_file: Path,
+    out_dir: Path,
+    filename_stem: str,
+    *,
+    dry_run: bool = False,
+) -> list[Path]:
+    """Split a statewide precinct JSON array into per-county files under out_dir."""
+    raw = json.loads(src_file.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        return []
+
+    by_county: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        county = str(row.get("county") or "").strip()
+        if not county or county == "FAKECOUNTY":
+            continue
+        by_county[county].append(row)
+
+    if not dry_run:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    written: list[Path] = []
+    updated_count = 0
+    for county in sorted(by_county):
+        dest_file = out_dir / f"{filename_stem}-{county}.json"
+        if not dry_run:
+            payload = json.dumps(by_county[county], separators=(",", ":")).encode("utf-8")
+            if not dest_file.is_file() or dest_file.read_bytes() != payload:
+                dest_file.write_bytes(payload)
+                updated_count += 1
+        written.append(dest_file)
+
+    if dry_run:
+        print(f"[dry-run] split {src_file} -> {len(written)} county file(s) in {out_dir}")
+    else:
+        print(
+            f"Split {src_file.name} -> {len(written)} county file(s) in {out_dir} "
+            f"({updated_count} updated)"
+        )
+    return written
 
 
 def _make_s3_client(region_name: str, max_workers: int = DEFAULT_MAX_WORKERS) -> Any:
@@ -140,16 +187,18 @@ def stage_elections(
     *,
     data_dir: Path,
     include_shapefiles: bool = False,
+    include_demographics: bool = False,
     dry_run: bool = False,
 ) -> list[Path]:
-    """Copy summary JSON exports into data/frontend/ (supports direct .json and legacy part*.txt dirs)."""
+    """Copy summary JSON exports into data/frontend/ and generate per-county precinct slices."""
     frontend_dir = data_dir / "frontend"
     absentee_out = frontend_dir / "absentee"
     results_out = frontend_dir / "electionResults"
+    demographics_out = frontend_dir / "demographics"
     shapefiles_out = frontend_dir / "shapeFiles"
 
     if not dry_run:
-        for d in (absentee_out, results_out, frontend_dir / "demographics", shapefiles_out):
+        for d in (absentee_out, results_out, demographics_out, shapefiles_out):
             d.mkdir(parents=True, exist_ok=True)
 
     staged: list[Path] = []
@@ -181,6 +230,29 @@ def stage_elections(
                     shutil.copy2(src_file, dest_file)
                     print(f"{src_file} -> {dest_file}")
                 staged.append(dest_file)
+
+                if suffix == "precinct":
+                    staged.extend(
+                        split_precinct_json_by_county(
+                            src_file,
+                            dest_file.parent / "byCounty",
+                            dest_file.stem,
+                            dry_run=dry_run,
+                        )
+                    )
+
+    if include_demographics:
+        for demo_file in sorted(demographics_out.glob("demographics-precinct-*.json")):
+            if not demo_file.is_file():
+                continue
+            staged.extend(
+                split_precinct_json_by_county(
+                    demo_file,
+                    demographics_out / "byCounty",
+                    demo_file.stem,
+                    dry_run=dry_run,
+                )
+            )
 
     if include_shapefiles:
         src_geo = data_dir / "geojson" / "precincts" / "2024_simple"
@@ -367,6 +439,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also copy 2024 simplified precinct shapefiles to data/frontend/shapeFiles/",
     )
     p_stage.add_argument(
+        "--include-demographics",
+        action="store_true",
+        help="Also split precinct demographic JSONs into data/frontend/demographics/byCounty/",
+    )
+    p_stage.add_argument(
         "--upload",
         action="store_true",
         help="Upload staged files to GAVOTE_S3_LATEST_BUCKET and invalidate staging CloudFront",
@@ -410,6 +487,7 @@ def main(argv: list[str] | None = None) -> None:
             elections,
             data_dir=data_dir,
             include_shapefiles=args.all or args.include_shapefiles,
+            include_demographics=args.all or args.include_demographics,
             dry_run=args.dry_run,
         )
         if args.upload:
